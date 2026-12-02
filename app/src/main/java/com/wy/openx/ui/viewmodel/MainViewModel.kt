@@ -7113,7 +7113,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** 插件对外服务的端口：优先 `aiProvider` 声明的地址，其次 service 型插件的清单端口。 */
+    /**
+     * 进插件管理页时静默探测一遍服务状态。
+     *
+     * 只读 [com.wy.openx.plugin.PluginServiceManager.runningPorts] 不够：插件的后台可能是
+     * **从它自己的面板里起的**（面板走容器终端拉起进程树，宿主不参与，也不申请 server
+     * 权限），宿主记录里根本没有它，列表会一直显示「服务未启动」。所以按清单声明的地址
+     * 挨个探端口。与 [refreshPluginServiceStatus] 的区别是批量、无 toast。
+     */
+    fun probePluginServices() {
+        viewModelScope.launch {
+            val merged = withContext(Dispatchers.IO) {
+                val map = com.wy.openx.plugin.PluginServiceManager.runningPorts().toMutableMap()
+                uiState.plugins.forEach { plugin ->
+                    val id = plugin.manifest.id
+                    // 宿主已记录端口就不用探；记录为 0（自管后台）时探一下能补出真实端口
+                    if ((map[id] ?: 0) > 0) return@forEach
+                    declaredServicePort(plugin)
+                        ?.takeIf { isLoopbackPortOpen(it) }
+                        ?.let { map[id] = it }
+                }
+                map
+            }
+            uiState = uiState.copy(pluginServices = merged)
+        }
+    }
+
+    /** 插件对外服务的端口：优先 `aiProvider` 声明的地址，其次清单里写明的 port。 */
     private fun declaredServicePort(plugin: com.wy.openx.plugin.InstalledPlugin): Int? {
         val baseUrl = plugin.manifest.aiProvider?.baseUrl.orEmpty().trim()
         if (baseUrl.isNotBlank()) {
@@ -7121,12 +7147,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ?.takeIf { it > 0 }
                 ?.let { return it }
         }
-        if (plugin.manifest.service.isNotBlank() &&
-            plugin.manifest.grantedPermissions.contains(com.wy.openx.plugin.PluginPermission.SERVER)
-        ) {
-            return if (plugin.manifest.port > 0) plugin.manifest.port else 18899
-        }
-        return null
+        return plugin.manifest.port.takeIf { it > 0 }
     }
 
     /** 探一下回环端口在不在听。超时给短点：探测只是辅助信息，不该让按钮转圈。 */

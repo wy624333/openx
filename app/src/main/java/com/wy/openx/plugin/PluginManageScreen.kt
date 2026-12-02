@@ -116,6 +116,8 @@ fun PluginManageScreen(
     onStopService: (String) -> Unit = {},
     /** 重新探测服务状态（容器里的进程可能是从插件面板里起的，宿主没有它的记录）。 */
     onRefreshServiceStatus: (String) -> Unit = {},
+    /** 进页时静默探测全部插件（不弹 toast），同于批量版 [onRefreshServiceStatus]。 */
+    onProbeServices: () -> Unit = {},
     /** 插件 env 快照：pluginId → (key → value)。清单声明 settings 后由宿主渲染，值存在这里。 */
     pluginEnv: Map<String, Map<String, String>> = emptyMap(),
     /** 改一项配置：pluginId, key, value。 */
@@ -130,6 +132,10 @@ fun PluginManageScreen(
     var uninstallTarget by remember { mutableStateOf<InstalledPlugin?>(null) }
     var showImportSheet by remember { mutableStateOf(false) }
     var showGuide by remember { mutableStateOf(false) }
+
+    // 每次进页探一次：从插件面板返回时，容器里自管的后台已经跑起来了，
+    // 而宿主记录里没有它，不探就永远显示「服务未启动」。
+    LaunchedEffect(Unit) { onProbeServices() }
 
     /** 从 content uri 取文件名（两个 picker 共用）。 */
     fun displayNameOf(uri: Uri, fallback: String): String =

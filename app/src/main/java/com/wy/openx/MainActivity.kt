@@ -759,6 +759,7 @@ private fun AppPageHost(vm: MainViewModel, page: AppScreen, exitApp: () -> Unit)
                             onStartService = { id -> vm.startPluginService(id) },
                             onStopService = { id -> vm.stopPluginService(id) },
                             onRefreshServiceStatus = { id -> vm.refreshPluginServiceStatus(id) },
+                            onProbeServices = { vm.probePluginServices() },
                             pluginEnv = vm.uiState.pluginEnv,
                             onUpdatePluginSetting = { id, k, v -> vm.updatePluginSetting(id, k, v) }
                         )
