@@ -61,6 +61,17 @@ data class ChatMessageModel(
     val queued: Boolean = false
 )
 
+/**
+ * 跳过末尾的排队用户消息，取真正的最后一条。
+ *
+ * 排队气泡是 append 到列表末尾的（见 `sendMessage` 的 queuedMsgId 分支）。凡是
+ * 「看最后一条是什么」的判定都得用它，否则排队消息一插入，last 就变成 USER：
+ * 流式正文会另开气泡（思考跑到正文里）、停止时落库落空、工具调用前思考不落库且
+ * 计时不断。
+ */
+fun List<ChatMessageModel>.lastSettledOrNull(): ChatMessageModel? =
+    dropLastWhile { it.role == MessageRole.USER && it.queued }.lastOrNull()
+
 data class ConversationModel(
     val id: Long,
     val title: String,

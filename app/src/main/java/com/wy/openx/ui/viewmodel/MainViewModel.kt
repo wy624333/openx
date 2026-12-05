@@ -28,6 +28,7 @@ import com.wy.openx.data.model.sanitized
 import com.wy.openx.data.util.ChatUtils
 import com.wy.openx.container.FileLogger
 import com.wy.openx.data.model.ChatMessageModel
+import com.wy.openx.data.model.lastSettledOrNull
 import com.wy.openx.service.FloatingOverlayController
 import com.wy.openx.service.OverlaySession
 import com.wy.openx.service.OverlaySessionState
@@ -464,6 +465,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // 注入容器路径解析后端：地址栏输入 `/root/...`、`~/.openx/...` 等容器路径时，
         // 浏览器据此映射到宿主真实文件再以 file:// 加载（否则 WebView 看不到 PRoot 视图，404）。
         it.browseFileSystem = browseFileSystem
+        // AI 后台截图时把浏览器页临时切到前台：面板关着时 WebView 在 hiddenHost（1×1、
+        // 移出屏幕），Chromium 不产帧，WebGL 抓不到。切到浏览器页后 WebView 迁入
+        // Compose 容器、正常合成，PixelCopy 才能拿到 3D 内容；截完立即切回原页面。
+        it.revealForCapture = {
+            val previous = screen
+            if (previous == AppScreen.Browser) {
+                // 已经在浏览器页，不需要切
+                ({})
+            } else {
+                screen = AppScreen.Browser
+                // 不在这里 delay：切页后 WebView 何时完成迁移由
+                // BrowserManager.awaitWebViewLaidOut() 轮询判定，固定等待不可靠。
+                // 用户可能在等待期间自己跳走了，那就不要再抢回来。
+                ({ if (screen == AppScreen.Browser) screen = previous })
+            }
+        }
     }
 
     /** AI 运行进度悬浮窗（进程级单例，偏好设置开关控制）。 */
@@ -1620,9 +1637,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // 但不能承接正文——否则 AI 输出正文时会把文字 append 到上一条工具消息上。
         // 压缩摘要是 ASSISTANT + author「系统」且排在展示序最末（压缩后），若不排除，
         // 新回答会被拼进摘要卡片，界面上看起来「AI 没有回复」。
-        if (current.isNotEmpty() && current.last().role == MessageRole.ASSISTANT &&
-            current.last().toolName == null && current.last().author != "系统") {
-            val last = current.last()
+        //
+        // 定位时**必须跳过末尾的排队用户消息**：排队气泡是 append 到 messages 末尾的，
+        // 若直接看 current.last()，它会变成 USER，下一帧就走「新建 assistant」分支，
+        // 把缺 `<thinking>` 开标签的后续思考文本当成正文另开一个气泡
+        // （表现为「AI 思考跑到消息气泡里」，且该气泡不被识别为思考、计时也断）。
+        val tail = current.dropLastWhile { it.role == MessageRole.USER && it.queued }
+        val last = tail.lastOrNull()
+        if (last != null && last.role == MessageRole.ASSISTANT &&
+            last.toolName == null && last.author != "系统") {
             // 追写缓冲：追加是摊销 O(1)，不把整条正文再拷一遍（见 SessionSlot.streamText）。
             // 只有交给 UI 时才 toString()。
             val buf = slot.streamTextOf(last.id)
@@ -1631,7 +1654,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (buf.isEmpty() && last.content.isNotEmpty()) buf.append(last.content)
             buf.append(text)
             val updated = last.copy(content = buf.toString())
-            slot.messages = current.dropLast(1) + updated
+            val idx = tail.size - 1
+            slot.messages = current.toMutableList().also { it[idx] = updated }
             // 该消息已承载过思考就不重复开段（ensure 内部判重）。
             if (text.contains("<think")) ensureThinkingSegment(conversationId, last.id)
         } else {
@@ -1640,7 +1664,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 id = nextMessageId.incrementAndGet(), role = MessageRole.ASSISTANT,
                 author = "构建助手", time = replyTime, content = text
             )
-            slot.messages = current + assistantMessage
+            // 插在排队消息**之前**：本轮回复不属于「下一轮」，排到用户排队气泡后面会乱序。
+            slot.messages = current.toMutableList().also { it.add(tail.size, assistantMessage) }
             // 新建的 assistant 消息从空缓冲开始
             slot.streamTextOf(assistantMessage.id).append(text)
             // 新建 assistant 消息 = 一段新思考的开始（推理模型先吐 `<thinking>`，
@@ -1746,7 +1771,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 必须按会话取（不能用前台投影）：多会话并行时每个标签都要显示自己那份正文。
      */
     private fun lastAssistantBody(conversationId: Long): String {
-        val msg = slotOf(conversationId).messages.lastOrNull() ?: return ""
+        val msg = slotOf(conversationId).messages.lastSettledOrNull() ?: return ""
         if (msg.role != MessageRole.ASSISTANT || msg.toolName != null) return ""
         return ChatUtils.extractThinkingContent(msg.content).first
     }
@@ -2632,7 +2657,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // 先把缓冲中的增量合并进消息（含最后不足150ms的内容），再落库
         flushDeltaToMessages(closingConversationId)
         slot.deltaAccumulator.clear()
-        val partial = slot.messages.lastOrNull()
+        val partial = slot.messages.lastSettledOrNull()
         if (partial?.role == MessageRole.ASSISTANT && partial.toolName == null && partial.content.isNotBlank()) {
             viewModelScope.launch { messageRepository.insert(cid, partial) }
         }
@@ -3496,7 +3521,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     // 工具调用前把已流式生成的思考消息（含 <thinking>）落库；
                     // 否则 AI 结束后 isSending=false 触发 Room 重载会把它覆盖掉，
                     // 表现为"工具调用组上方的思考过程消失"
-                    val pendingAssistant = rq.messages.lastOrNull()
+                    val pendingAssistant = rq.messages.lastSettledOrNull()
                     if (pendingAssistant?.role == MessageRole.ASSISTANT && pendingAssistant.toolName == null && pendingAssistant.content.isNotBlank()) {
                         try { messageRepository.insert(conversationId, pendingAssistant) } catch (_: Exception) {}
                         // 这段思考已经产出完、即将执行工具 → 落定它的结束时刻。

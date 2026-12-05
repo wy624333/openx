@@ -306,13 +306,20 @@ class BrowserTool : AgentTool {
                     saveNote = "（截图落盘失败：${e.message}）"
                 }
                 val containerPath = "/root/workspace/browser-screenshots/$fileName"
-                val viewport = m.getViewportInfo(resolvedTabId)
+                // 走了 VirtualDisplay 时 WebView 已缩回 1×1，此时查 JS viewport 只会得到
+                // 1×1，改用截图本身的像素尺寸（它就是页面按屏幕视口渲染的结果）。
+                val viewport = if (image.width > 0 && image.height > 0) {
+                    "{\"w\":${image.width},\"h\":${image.height},\"dpr\":${m.densityScale()}}"
+                } else {
+                    m.getViewportInfo(resolvedTabId)
+                }
                 cleanupOldScreenshots(dir)
                 ok(action, linkedMapOf(
                     "status" to JsonPrimitive("captured"),
                     "filePath" to JsonPrimitive(containerPath),
                     "hostPath" to JsonPrimitive(outFile.absolutePath),
                     "viewport" to m.parseEvalResult(viewport),
+                    "capturePath" to JsonPrimitive(m.diag),
                     "note" to JsonPrimitive("截图已保存，可用 file_manager 读取 $containerPath $saveNote")
                 ), tabId = resolvedTabId)
             } else {

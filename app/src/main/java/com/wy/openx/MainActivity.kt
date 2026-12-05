@@ -92,9 +92,17 @@ class MainActivity : ComponentActivity() {
         // onAttachedToWindow，Chromium 光栅化不启动，AI 截图恒为纯白图。
         // 正确做法：在组合完成后的 LaunchedEffect 里（setContentView 已执行完）再 addView。
         val hiddenBrowserHost = android.widget.FrameLayout(this).apply {
+            // 平时必须保持极小尺寸并移出屏幕。
+            // Three.js / WebGL 这类带 requestAnimationFrame 无限循环的页面（如
+            // island-cabin.html），若按全屏尺寸常驻会直接卡死——退出浏览器后 WebView
+            // 回到这里仍在全屏跑 3D 场景，GPU/CPU 吃满。
+            // 但 CDP 截图又要求 WebView 真正可见才产帧，所以截图前由
+            // BrowserManager 临时放大到全屏，截完立即缩回。
             layoutParams = android.view.ViewGroup.LayoutParams(1, 1)
-            alpha = 0.001f
+            alpha = 0.01f
             translationX = -10000f
+            isClickable = false
+            isFocusable = false
         }
 
         setContent {
@@ -117,6 +125,8 @@ class MainActivity : ComponentActivity() {
                     findViewById<android.view.ViewGroup>(android.R.id.content)?.addView(hiddenBrowserHost)
                 }
                 vm.browserManager.attachHiddenHost(hiddenBrowserHost)
+                // VirtualDisplay 截图需要 Activity 作为 Presentation 宿主
+                vm.browserManager.attachActivity(this@MainActivity)
                 // [PLUGIN-MOD] 启动时扫描插件并刷新侧边栏快捷区
                 vm.loadPlugins()
                 // 启动 Git 缺凭据请求监听（容器内 credential helper → 文件 IPC → 全局弹窗）

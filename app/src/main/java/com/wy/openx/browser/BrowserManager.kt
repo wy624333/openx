@@ -1,15 +1,26 @@
 package com.wy.openx.browser
 
+import android.app.Activity
+import android.app.Presentation
 import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.Image
+import android.media.ImageReader
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
 import android.view.MotionEvent
+import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
 import android.webkit.JsPromptResult
@@ -36,6 +47,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
@@ -45,7 +57,11 @@ import java.util.concurrent.ConcurrentHashMap
 data class BrowserImage(
     val mimeType: String,
     val base64Data: String,
-    val path: String = ""
+    val path: String = "",
+    /** 截图实际像素尺寸。VirtualDisplay 截图后 WebView 已缩回 1×1，
+     * 此时再查 JS viewport 只会得到 1×1，所以尺寸随图一起回传。 */
+    val width: Int = 0,
+    val height: Int = 0
 )
 
 data class BrowserTabState(
@@ -141,6 +157,36 @@ class BrowserManager private constructor(
         private const val HEADLESS_HEIGHT_DP = 915
         private const val MAX_CONSOLE_LOGS = 200
         private const val DIALOG_TIMEOUT_MS = 30_000L
+        /** 虚拟显示器取帧的总超时。 */
+        private const val VIRTUAL_DISPLAY_TIMEOUT_MS = 4_000L
+        private const val FRAME_POLL_INTERVAL_MS = 60L
+        /** 切页后等 WebView 完成布局的超时。 */
+        private const val LAYOUT_WAIT_TIMEOUT_MS = 3_000L
+        private const val LAYOUT_POLL_INTERVAL_MS = 50L
+        /** 小于这个尺寸视为未完成布局（hiddenHost 是 1×1）。 */
+        private const val MIN_LAID_OUT_PX = 2
+
+        /**
+         * 算 PixelCopy 要抓的矩形（裁到屏幕内）。返回 null = 完全不可见。
+         *
+         * 抽成纯函数是为了能单测边界：WebView 部分滑出屏幕、完全在屏外
+         * （面板关闭时挂在 hiddenHost：translationX -10000）、尺寸为 0。
+         * PixelCopy 的 srcRect 必须落在 window 内，越界会直接失败。
+         *
+         * @return [left, top, right, bottom]，坐标系同 getLocationInWindow
+         */
+        internal fun captureRectInScreen(
+            locX: Int, locY: Int, viewW: Int, viewH: Int,
+            screenW: Int, screenH: Int
+        ): IntArray? {
+            if (viewW <= 0 || viewH <= 0 || screenW <= 0 || screenH <= 0) return null
+            val left = locX.coerceAtLeast(0)
+            val top = locY.coerceAtLeast(0)
+            val right = (locX + viewW).coerceAtMost(screenW)
+            val bottom = (locY + viewH).coerceAtMost(screenH)
+            if (right - left <= 0 || bottom - top <= 0) return null
+            return intArrayOf(left, top, right, bottom)
+        }
         /** 媒体预览包装页的缓存子目录与过期时间（仅用于清理旧文件）。 */
         private const val MEDIA_PREVIEW_DIR = "media-preview"
         private const val MEDIA_PREVIEW_TTL_MS = 24L * 60 * 60 * 1000
@@ -235,8 +281,30 @@ class BrowserManager private constructor(
             val existing = sharedInstance
             if (existing != null) return existing
             return synchronized(this) {
-                sharedInstance ?: BrowserManager(context.applicationContext).also { sharedInstance = it }
+                sharedInstance ?: BrowserManager(context.applicationContext).also {
+                    sharedInstance = it
+                    enableDevtoolsForScreenshot()
+                }
             }
+        }
+
+        /**
+         * 无条件开启 WebView 内容调试。
+         *
+         * 这是 [CdpScreenshot] 的前提：不开就没有 devtools unix socket，
+         * AI 后台截图只能退回软件绘制，WebGL 恒为空白。
+         *
+         * 为什么不能跟随「开发者工具」设置（[BrowserSettingsStore.devTools]）：
+         * 那是给用户看的 Eruda 面板开关，默认关闭；而截图是 AI 的核心能力，
+         * 不能要求用户先去开一个开发者选项。
+         *
+         * 代价：USB 调试连接后可用 chrome://inspect 查看 WebView 内容。
+         * 本应用本身就以「AI 可操作浏览器」为设计目标，且仅对物理接触设备的人有效，
+         * 这个权限面与现有能力（无障碍、Shizuku、终端）相比不增加实质风险。
+         */
+        private fun enableDevtoolsForScreenshot() {
+            runCatching { WebView.setWebContentsDebuggingEnabled(true) }
+                .onFailure { FileLogger.w(TAG, "开启 WebView 调试失败: ${it.message}") }
         }
 
         fun getShared(): BrowserManager? = sharedInstance
@@ -819,9 +887,6 @@ class BrowserManager private constructor(
      */
     fun attachHiddenHost(host: ViewGroup) {
         hiddenHost = host
-        val density = appContext.resources.displayMetrics.density
-        val width = (HEADLESS_WIDTH_DP * density).toInt().coerceAtLeast(1)
-        val height = (HEADLESS_HEIGHT_DP * density).toInt().coerceAtLeast(1)
         tabs.forEach { tab ->
             val wv = tab.webView
             val parent = wv.parent
@@ -829,7 +894,16 @@ class BrowserManager private constructor(
             // 面板打开时，激活 Tab 由 Compose 容器持有，不要抢过来
             if (containerView != null && parent === containerView) return@forEach
             (parent as? ViewGroup)?.removeView(wv)
-            host.addView(wv, ViewGroup.LayoutParams(width, height))
+            // 尺寸跟随宿主（宿主平时是 1×1，截图时会临时放大到全屏）：
+            // 用 MATCH_PARENT 而不是固定尺寸，这样宿主放大时 WebView 跟着填满，
+            // Chromium 按真实视口排版，CDP 截出来的版式与浏览时一致。
+            host.addView(
+                wv,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
         }
     }
 
@@ -1889,14 +1963,378 @@ class BrowserManager private constructor(
         }
         if (wv.width <= 0 || wv.height <= 0) return@withContext null
 
-        // 等待视觉状态就绪（API 23+ 原生机制，保证光栅化合成完毕）
+        val bitmap = captureViaBestPath(tab) ?: return@withContext null
+
+        val width = bitmap.width
+        val height = bitmap.height
+        val baos = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, SCREENSHOT_QUALITY, baos)
+        bitmap.recycle()
+        BrowserImage(
+            mimeType = "image/jpeg",
+            base64Data = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP),
+            width = width,
+            height = height
+        )
+    }
+
+    /**
+     * 截图时临时把内置浏览器页切到前台，返回「切回原页面」的函数。
+     *
+     * 仅作为 VirtualDisplay 不可用时的**兜底**（例如厂商 ROM 禁了虚拟显示器）。
+     * 主路径是 [captureByVirtualDisplay]，它离屏渲染，用户完全看不到。
+     *
+     * null = 未注入。
+     */
+    @Volatile
+    var revealForCapture: (suspend () -> (() -> Unit))? = null
+
+    /**
+     * MainActivity 引用。VirtualDisplay 截图需要它作为 Presentation 的宿主——
+     * `Presentation(activity, display)` 是 Android 往虚拟显示器渲染 View 的官方方式，
+     * 手动 `WindowManager.addView` 需要 token 或悬浮窗权限，在 application context 下会失败。
+     */
+    @Volatile
+    private var hostActivity: Activity? = null
+
+    fun attachActivity(activity: Activity?) {
+        hostActivity = activity
+    }
+
+    /**
+     * 按当前 View 挂载情况选最合适的截图路径。
+     *
+     * 面板开着（WebView 在 Compose 容器里、用户看得见）：直接抓。
+     * 面板关着：优先 [captureByVirtualDisplay]（离屏渲染，用户不可见）；
+     * 不可用时退回切页 + 抓图。
+     */
+    /** 最近一次截图走的路径与关键尺寸，供 BrowserTool 回传诊断。 */
+    @Volatile
+    var diag: String = ""
+        private set
+
+    private suspend fun captureViaBestPath(tab: TabHolder): Bitmap? {
+        val host = hiddenHost
+        val wv = tab.webView
+        diag = "parent=${if (wv.parent === host) "hidden" else if (wv.parent === containerView) "container" else "other"}" +
+            " size=${wv.width}x${wv.height} container=${containerView != null}" +
+            " activity=${hostActivity != null} reveal=${revealForCapture != null}"
+        if (containerView != null || host == null || wv.parent !== host) {
+            diag += " →direct"
+            return captureBitmap(wv)
+        }
+        // 主路径：虚拟显示器离屏渲染，用户看不到
+        captureByVirtualDisplay(tab)?.let {
+            diag += " →vd"
+            return it
+        }
+        diag += " →vd-failed"
+
+        // 兜底：切到浏览器页，WebView 迁入 Compose 容器后正常合成
+        val reveal = revealForCapture
+        if (reveal == null) {
+            diag += " →no-reveal"
+            return captureBitmap(wv)
+        }
+        val restore = reveal()
+        return try {
+            awaitWebViewLaidOut(wv)
+            diag += " →reveal(${wv.width}x${wv.height})"
+            captureBitmap(wv)
+        } finally {
+            restore()
+        }
+    }
+
+    /**
+     * 轮询等 WebView 拿到正常尺寸（> [MIN_LAID_OUT_PX]）。
+     *
+     * 不能用固定 delay：WebView 从 hiddenHost 迁到 Compose 容器要经历
+     * 重组 → AndroidView factory → 测量 → 布局 → 首帧，在慢设备上可超过 1 秒。
+     * 提前截图会得到 hiddenHost 的 1×1 尺寸，截出纯白图。
+     */
+    private suspend fun awaitWebViewLaidOut(wv: WebView) {
+        val deadline = SystemClock.uptimeMillis() + LAYOUT_WAIT_TIMEOUT_MS
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (wv.width > MIN_LAID_OUT_PX && wv.height > MIN_LAID_OUT_PX) return
+            delay(LAYOUT_POLL_INTERVAL_MS)
+        }
+        FileLogger.w(TAG, "等 WebView 布局超时（${wv.width}x${wv.height}）")
+    }
+
+
+    /**
+     * 把 WebView 临时挂到虚拟显示器上渲染，再从 ImageReader 读帧。
+     *
+     * 为什么需要：WebGL 只存在于合成结果里，CDP 的 renderer 层输出拿不到
+     * （实测 island-cabin.html 只能抓到 CSS 背景）；而 PixelCopy 要求 View 真的
+     * 显示在屏幕上——临时放大到全屏会让用户看到浏览器盖住聊天页（用户已报）。
+     * 虚拟显示器能同时满足「真实 GPU 合成」与「用户不可见」。
+     *
+     * 实现用 [Presentation] 而不是手动 `WindowManager.addView`：后者需要 window token
+     * 或悬浮窗权限，在 application context 下抛 BadTokenException（上一版实测失败原因）。
+     * Presentation 是 Android 往虚拟显示器放 View 的官方方式。
+     *
+     * 返回 null 表示不可用（无 Activity / 创建失败 / 无帧），由调用方退回切页路径。
+     */
+    private suspend fun captureByVirtualDisplay(tab: TabHolder): Bitmap? {
+        val activity = hostActivity
+        if (activity == null) {
+            FileLogger.w(TAG, "虚拟显示器跳过: hostActivity 为 null")
+            return null
+        }
+        val wv = tab.webView
+        val parent = wv.parent as? ViewGroup
+        if (parent == null) {
+            FileLogger.w(TAG, "虚拟显示器跳过: WebView 无父容器")
+            return null
+        }
+        val metrics = appContext.resources.displayMetrics
+        val w = metrics.widthPixels.coerceAtLeast(1)
+        val h = metrics.heightPixels.coerceAtLeast(1)
+
+        val reader = runCatching {
+            ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        }.getOrNull() ?: return null
+
+        var vd: VirtualDisplay? = null
+        var presentation: Presentation? = null
+        try {
+            val dm = appContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                ?: return null
+            vd = dm.createVirtualDisplay(
+                "openx-shot", w, h, metrics.densityDpi, reader.surface,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+            ) ?: return null
+            val display = vd.display ?: return null
+
+            // 把 WebView 从 hiddenHost 搬到 Presentation 里
+            parent.removeView(wv)
+            presentation = Presentation(activity, display).apply {
+                setContentView(
+                    wv,
+                    ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+                show()
+            }
+
+            // 等 WebView 在 Presentation 里真正拿到屏幕尺寸。
+            // WebView 平时在 hiddenHost 是 1×1，搬进全屏 Presentation 后 Chromium 要
+            // 重新布局、页面 resize 回调要重跑（Three.js 在 resize 里重设 renderer
+            // 尺寸并重画）。实测不等就取帧，抓到的是 1×1 时期的内容或只有 CSS 背景。
+            val layoutDeadline = SystemClock.uptimeMillis() + LAYOUT_WAIT_TIMEOUT_MS
+            while (SystemClock.uptimeMillis() < layoutDeadline) {
+                if (wv.width > MIN_LAID_OUT_PX && wv.height > MIN_LAID_OUT_PX) break
+                delay(LAYOUT_POLL_INTERVAL_MS)
+            }
+            // 布局完成后再给渲染管线时间出首帧
+            delay(FRAME_POLL_INTERVAL_MS)
+
+            // 取帧：VirtualDisplay 刚创建时 ImageReader 里的缓冲是空白的，
+            // 必须丢弃空帧等真正渲染完成。实测同一路径时好时坏——页面渲染快就成，
+            // 慢就抓到纯白图（上次成功、这次失败的差异就在这里）。
+            val deadline = SystemClock.uptimeMillis() + VIRTUAL_DISPLAY_TIMEOUT_MS
+            var result: Bitmap? = null
+            while (SystemClock.uptimeMillis() < deadline) {
+                val image = reader.acquireLatestImage()
+                if (image == null) {
+                    delay(FRAME_POLL_INTERVAL_MS)
+                    continue
+                }
+                val bmp = image.use { imageToBitmap(it) }
+                if (bmp == null) {
+                    delay(FRAME_POLL_INTERVAL_MS)
+                    continue
+                }
+                if (isBlankBitmap(bmp)) {
+                    // 空帧（未渲染）：丢掉，继续等下一帧
+                    bmp.recycle()
+                    delay(FRAME_POLL_INTERVAL_MS)
+                    continue
+                }
+                result = bmp
+                break
+            }
+            if (result == null) {
+                FileLogger.w(TAG, "虚拟显示器在超时内未渲染出内容（一直是空帧）")
+            }
+            return result
+        } catch (e: Exception) {
+            FileLogger.w(TAG, "虚拟显示器截图失败: ${e.message}")
+            return null
+        } finally {
+            // 先关 Presentation（它持有 wv），再把 WebView 送回 hiddenHost
+            runCatching { presentation?.dismiss() }
+            runCatching {
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                if (wv.parent == null) {
+                    parent.addView(
+                        wv,
+                        ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    )
+                }
+            }
+            runCatching { vd?.release() }
+            runCatching { reader.close() }
+        }
+    }
+
+    /**
+     * 判断是不是空白帧（VirtualDisplay 刚建立、页面尚未渲染出内容）。
+     *
+     * 两种情况都算空：
+     * 1. 全透明或全接近纯白（VirtualDisplay 初始缓冲）
+     * 2. **整个采样区域只有一种颜色**——典型是只画出了 CSS 背景色（如 island-cabin
+     *    的 #0e1626 深蓝），WebGL canvas 还没渲染。实测：WebView 从 1×1 搬到全屏后
+     *    只等 60ms 就取帧，拿到的正是这种「纯背景色」图，尺寸 17KB。
+     */
+    private fun isBlankBitmap(bmp: Bitmap): Boolean {
+        val stepX = (bmp.width / 16).coerceAtLeast(1)
+        val stepY = (bmp.height / 16).coerceAtLeast(1)
+        var sampled = 0
+        var blank = 0
+        val first = bmp.getPixel(bmp.width / 2, bmp.height / 2)
+        var sameAsFirst = 0
+        var y = stepY / 2
+        while (y < bmp.height) {
+            var x = stepX / 2
+            while (x < bmp.width) {
+                val c = bmp.getPixel(x, y)
+                val a = (c ushr 24) and 0xFF
+                val r = (c ushr 16) and 0xFF
+                val g = (c ushr 8) and 0xFF
+                val b = c and 0xFF
+                sampled++
+                if (a < 8 || (r > 248 && g > 248 && b > 248)) blank++
+                // 颜色近似判断（容差 12）：JPEG 压缩会让同一色块产生细微差异
+                if (kotlin.math.abs(r - ((first ushr 16) and 0xFF)) < 12 &&
+                    kotlin.math.abs(g - ((first ushr 8) and 0xFF)) < 12 &&
+                    kotlin.math.abs(b - (first and 0xFF)) < 12
+                ) sameAsFirst++
+                x += stepX
+            }
+            y += stepY
+        }
+        if (sampled == 0) return true
+        // 全部纯白/透明 → 空
+        if (blank == sampled) return true
+        // 几乎只有一种颜色（≥98%）→ 只有背景，无内容
+        return sameAsFirst * 100 / sampled >= 98
+    }
+
+    /** ImageReader 的 RGBA_8888 帧转 Bitmap，处理 rowStride 行尾填充。 */
+    private fun imageToBitmap(image: Image): Bitmap? {
+        val plane = image.planes.firstOrNull() ?: return null
+        val buffer = plane.buffer
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        if (pixelStride <= 0 || rowStride <= 0) return null
+        val rowPadding = rowStride - pixelStride * image.width
+        val padded = Bitmap.createBitmap(
+            image.width + rowPadding / pixelStride,
+            image.height,
+            Bitmap.Config.ARGB_8888
+        )
+        padded.copyPixelsFromBuffer(buffer)
+        if (rowPadding == 0) return padded
+        val cropped = Bitmap.createBitmap(padded, 0, 0, image.width, image.height)
+        padded.recycle()
+        return cropped
+    }
+
+    /**
+     * 抓一张 Bitmap。优先 PixelCopy，再 CDP，最后软件绘制。
+     *
+     * **PixelCopy 优先**：它抓的是 SurfaceFlinger 合成后的结果，WebGL 一定在内。
+     * 实测依据：island-cabin.html（Three.js）CDP 无论 fromSurface 真假都只抓到
+     * CSS 背景层，而系统截屏（同样走合成结果）能完整抓到 3D 岛屿小屋。
+     */
+    private suspend fun captureBitmap(wv: WebView): Bitmap? {
         waitForVisualState(wv)
 
+        return captureByPixelCopy(wv)
+            ?: CdpScreenshot.capture(wv.url, SCREENSHOT_QUALITY)
+            ?: captureBySoftwareDraw(wv)
+    }
+
+
+    /**
+     * 用 PixelCopy 抓 WebView 在窗口中的**实际显示内容**（含 WebGL）。
+     *
+     * 为什么不能用 `wv.draw(softwareCanvas)` 代替：WebView 是 LAYER_TYPE_HARDWARE，
+     * WebGL / `<video>` / canvas 的内容全在 GPU 纹理里，软件 Canvas 回读不到，
+     * 画出来是空白（这正是「AI 用内置浏览器时看不到 WebGL 页面」的原因）。
+     * PixelCopy 读的是窗口合成后的 Surface，不分硬件层。
+     *
+     * 返回 null 表示不适用（不在窗口上 / 完全在可视区外 / 调用失败），由调用方退回软件绘制。
+     * 部分超出屏幕时只抓可见部分（rect 裁到屏幕内，否则 PixelCopy 直接失败）。
+     */
+    private suspend fun captureByPixelCopy(wv: WebView): Bitmap? {
+        if (wv.width <= 0 || wv.height <= 0) return null
+        val window = windowOf(wv) ?: return null
+        val loc = IntArray(2)
+        wv.getLocationInWindow(loc)
+        val metrics = appContext.resources.displayMetrics
+        val r = captureRectInScreen(
+            loc[0], loc[1], wv.width, wv.height,
+            metrics.widthPixels, metrics.heightPixels
+        ) ?: return null
+
+        val bitmap = Bitmap.createBitmap(r[2] - r[0], r[3] - r[1], Bitmap.Config.ARGB_8888)
+        val deferred = CompletableDeferred<Int>()
+        try {
+            PixelCopy.request(
+                window,
+                Rect(r[0], r[1], r[2], r[3]),
+                bitmap,
+                { result -> deferred.complete(result) },
+                Handler(Looper.getMainLooper())
+            )
+        } catch (e: Exception) {
+            // 窗口已销毁（Activity 重建瞬间）或参数越界
+            bitmap.recycle()
+            return null
+        }
+        val result = withTimeoutOrNull(2_000) { deferred.await() }
+        if (result != PixelCopy.SUCCESS) {
+            bitmap.recycle()
+            return null
+        }
+        return bitmap
+    }
+
+    /**
+     * WebView 所在窗口。
+     *
+     * `View.getWindow()` 不存在（只有 getWindowToken / getWindowId），
+     * 所以只能沿 Context 链找 Activity。WebView 由 Compose 的 LocalContext 创建、
+     * hiddenHost 的 Context 也是 MainActivity，链上能拿到。
+     */
+    private fun windowOf(wv: WebView): Window? {
+        var ctx: Context? = wv.context
+        while (ctx is ContextWrapper) {
+            if (ctx is Activity) return ctx.window
+            ctx = ctx.baseContext
+        }
+        return null
+    }
+
+    /**
+     * 软件绘制兜底：把 WebView 临时切为 LAYER_TYPE_SOFTWARE，遍历 display list 画到 Bitmap。
+     *
+     * 能抓到普通 HTML/CSS 内容，但 **WebGL / video 等 GPU 内容会是空白**。
+     * 仅在 [captureByPixelCopy] 不适用时使用（离屏、面板关闭）。
+     */
+    private fun captureBySoftwareDraw(wv: WebView): Bitmap? {
+        if (wv.width <= 0 || wv.height <= 0) return null
         val bitmap = Bitmap.createBitmap(wv.width, wv.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
-
-        // 关键：WebView 处于硬件层时，software Canvas 回读不到 GPU 帧缓冲——离屏未挂载、或挂载到窗口（打开过浏览器面板）都会白屏；
-        // 因此截图期间一律临时切为 LAYER_TYPE_SOFTWARE 遍历 display list 真实绘制到 Bitmap，画完还原。
         val oldLayerType = wv.layerType
         wv.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
         try {
@@ -1904,11 +2342,7 @@ class BrowserManager private constructor(
         } finally {
             wv.setLayerType(oldLayerType, null)
         }
-
-        val baos = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, SCREENSHOT_QUALITY, baos)
-        bitmap.recycle()
-        BrowserImage(mimeType = "image/jpeg", base64Data = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP))
+        return bitmap
     }
 
     private suspend fun waitForVisualState(wv: WebView, timeoutMs: Long = 500L) {
@@ -1927,6 +2361,9 @@ class BrowserManager private constructor(
 
     suspend fun screenshotIfVisible(tabId: String? = null): BrowserImage? =
         if (isVisible(tabId)) screenshot(tabId) else null
+
+    /** 屏幕密度倍率，供截图后拼 viewport（此时 WebView 已缩回 1×1，查不到 JS 值）。 */
+    fun densityScale(): Float = appContext.resources.displayMetrics.density
 
     suspend fun getViewportInfo(tabId: String? = null): String = withContext(Dispatchers.Main) {
         val tab = resolveTab(tabId)

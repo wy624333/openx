@@ -293,6 +293,7 @@ import com.wy.openx.container.BrowseClipboard
 import com.wy.openx.container.FileLogger
 import com.wy.openx.data.util.ChatUtils
 import com.wy.openx.data.model.ChatMessageModel
+import com.wy.openx.data.model.lastSettledOrNull
 import com.wy.openx.data.model.ApiPreset
 import com.wy.openx.data.model.MessageRole
 import com.wy.openx.data.model.PendingToolCallInfo
@@ -586,7 +587,7 @@ fun AgentConsoleScreen(
     //
     // 现算的代价可忽略（一次 lastOrNull/字段读），且 groups 本来就把 uiState.messages
     // 当 remember key，不会因此多重建。
-    val lastMsg = uiState.messages.lastOrNull()
+    val lastMsg = uiState.messages.lastSettledOrNull()
     val streamingMsgId = if (
         uiState.isSending && lastMsg != null &&
         lastMsg.role == MessageRole.ASSISTANT && lastMsg.toolName == null
