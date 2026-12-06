@@ -1658,6 +1658,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             slot.messages = current.toMutableList().also { it[idx] = updated }
             // 该消息已承载过思考就不重复开段（ensure 内部判重）。
             if (text.contains("<think")) ensureThinkingSegment(conversationId, last.id)
+            // 思考闭合（`</think` 出现）即收尾：正文一出现，这段思考必然已经吐完。
+            // 不等「工具调用前 / 整轮结束」——那会让标题停在「正在思考」继续跳秒。
+            // 只查增量 + 缓冲尾部窗口，不对长正文做全文扫描（本函数 150ms 一次）。
+            if ((text.takeLast(48) + buf.takeLast(48)).contains("</think")) {
+                finishThinkingSegment(conversationId)
+            }
         } else {
             val replyTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
             val assistantMessage = ChatMessageModel(
@@ -1671,6 +1677,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // 新建 assistant 消息 = 一段新思考的开始（推理模型先吐 `<thinking>`，
             // 工具循环里上一段已随工具消息收尾，故每条新消息对应一段）。
             if (text.contains("<think")) ensureThinkingSegment(conversationId, assistantMessage.id)
+            // 单帧就把整段思考（含 `</think`）吐完的短思考：同样立即收尾。
+            if (text.contains("</think")) finishThinkingSegment(conversationId)
+        }
+        // 已经在吐字 = 连接是通的，不可能还在「重连中」。
+        //
+        // 重连标记可能由**被打断的旧轮迟到写入**：立即发送队列消息时 `stopStreaming`
+        // 会 cancel 旧轮并清掉它，但 cancel 奈何不了阻塞中的长工具（terminal 命令可跑 1800s），
+        // 旧轮工具结束后继续跑、重新发请求、失败重连 → 把 reconnecting 写成 true；
+        // 而它迟到的 finally 又因代次守卫（`runGeneration` 已抬）被**整体作废**，
+        // 来不及把这个 true 复位。不清就会一直显示「重连中」，即便 AI 已经开始思考/回复。
+        if (slot.reconnecting) {
+            slot.reconnecting = false
+            slot.reconnectAttempt = 0
+            slot.reconnectMax = 0
         }
         if (conversationId == _uiState.currentConversationId) refreshProjection()
         // 后台会话的流式正文直接写槽、不经 editSlot，故这里补一次悬浮窗重算信号——
@@ -1703,16 +1723,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 为什么结束时刻必须在 VM 落定：思考块是 LazyColumn 的 item，
      * 用户滚动时会被销毁、UI 侧的计时协程随即取消，只在 UI 定格会少算秒数。
      *
-     * @param messageId 指定收尾哪条消息的段；null = 收尾该会话**最后一条**仍进行中的段。
+     * @param messageId 该轮已落定的助手消息 id；非空时顺带丢弃它的可追写缓冲。
+     *   收尾哪几段与它无关——所有未结束的段都会一次落定。
      */
     private fun finishThinkingSegment(conversationId: Long, messageId: Long? = null) {
+        // 廉价前置检查：没有未收尾的段就直接返回（本函数在流式期间可能每帧被调到）。
+        if (slotOf(conversationId).thinkingSegments.values.none { it.endAt == null }) {
+            messageId?.let { slotOf(conversationId).streamText.remove(it) }
+            return
+        }
         editSlot(conversationId) {
-            val target = messageId ?: thinkingSegments.entries
-                .filter { it.value.endAt == null }
-                .maxByOrNull { it.key }?.key ?: return@editSlot
-            val cur = thinkingSegments[target] ?: return@editSlot
-            if (cur.endAt != null) return@editSlot
-            thinkingSegments = thinkingSegments + (target to cur.copy(endAt = System.currentTimeMillis()))
+            val now = System.currentTimeMillis()
+            // 思考是串行的：任何时刻最多一段在跑。因此一次收尾必须落定**所有**未结束的段。
+            // 旧实现只收尾 `maxByOrNull { it.key }` 那一段，一轮里有多段思考时（思考→工具→
+            // 再思考，或流式期间消息 id 漂移留下旧段），早段的 endAt 永远是 null，
+            // 标题卡在「正在思考（N秒）」持续跳秒——就是用户看到的「思考结束了时间还在走」。
+            thinkingSegments = thinkingSegments.mapValues { (_, t) ->
+                if (t.endAt == null) t.copy(endAt = now) else t
+            }
         }
         // 这条消息的正文已落定：丢掉可追写缓冲（内容已在 messages.content 里）。
         // 不丢的话缓冲会一直驻留，白白占着一份与正文等长的内存。
@@ -2977,6 +3005,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // 新轮抢占：递增代次，让上一轮（若还被阻塞工具卡着、finally 迟到）变成「过期轮」。
         // 见 SessionSlot.runGeneration 注释；与 finally 里的代次守卫配套。
         slotOf(sendCid).runGeneration++
+        // 新一轮开始：重连/工具状态从零开始。
+        //
+        // 旧轮被 cancel 后若还阻塞在长工具里，它迟到的写入（重连回调、工具名）会落到
+        // 这个**同一个**槽上；而它自己的收尾已被代次守卫作废，没人会再清理。
+        // 新轮在跑，这些残留就只能靠这里抹掉。
+        slotOf(sendCid).apply {
+            reconnecting = false
+            reconnectAttempt = 0
+            reconnectMax = 0
+        }
 
         streamJob = viewModelScope.launch(AppContextHolder.ConversationId(sendCid)) {
             // 本轮请求归属的会话：在**发送入口**就已锁定（sendCid = 指定会话或当时前台），
@@ -3544,6 +3582,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     editSlot(requestConversationId) {
                         messages = messages + toolCallMsg
                         currentToolName = toolName
+                        // 走到工具调用 = 本轮请求已经成功返回，不在重连中。
+                        // 与 `flushDeltaToMessages` 同一理由：被打断旧轮的迟到写入不能留在状态上。
+                        reconnecting = false
+                        reconnectAttempt = 0
+                        reconnectMax = 0
                     }
                     uiState = uiState.copy(logs = uiState.logs + "[工具] 正在调用: $toolName")
                     messageRepository.insert(conversationId, toolCallMsg)

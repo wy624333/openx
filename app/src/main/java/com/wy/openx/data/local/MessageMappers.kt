@@ -63,7 +63,11 @@ fun ChatMessageModel.toEntity(conversationId: Long): MessageEntity {
         toolResult = toolResult,
         folded = folded,
         seq = seq,
-        queued = queued
+        // `queued` 是**纯内存瞬态**（排队中、尚未真正发出），不落库。
+        // 落库会留下 queued=true 的幽灵行：重启/重建消息列表后气泡被隐藏，
+        // `lastSettledOrNull` 还会误跳过末尾用户消息。队列本身也不持久化，
+        // 写 false 与「重启后队列已丢」的真实状态一致。
+        queued = false
     )
 }
 

@@ -34,9 +34,14 @@ data class ThinkingTiming(
     val startAt: Long,
     val endAt: Long? = null
 ) {
-    /** 该段用时（秒）。`endAt` 为空（进行中）时按「到现在」算。 */
-    fun elapsedSec(now: Long = System.currentTimeMillis()): Int =
-        (((endAt ?: now) - startAt) / 1000).toInt().coerceAtLeast(0)
+    /**
+     * 该段用时（**十分之一秒**）。`endAt` 为空（进行中）时按「到现在」算。
+     *
+     * 用十分之一秒而不是整秒：部分模型思考只有几百毫秒，整秒取整后一律显示「0秒」，
+     * 看起来像计时坏了。精度定为 0.1s 而非毫秒——那是人眼可读的上限，再细只是噪声。
+     */
+    fun elapsedTenths(now: Long = System.currentTimeMillis()): Int =
+        (((endAt ?: now) - startAt) / 100).toInt().coerceAtLeast(0)
 
     /** 是否已结束（有明确用时，UI 应停止跳秒）。 */
     val finished: Boolean get() = endAt != null

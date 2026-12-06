@@ -648,8 +648,16 @@ fun AgentConsoleScreen(
     val compactionSummaryIds = remember(compactionSummaryByMarker) {
         compactionSummaryByMarker.values.mapTo(HashSet()) { it.first }
     }
-    val visibleMessages = remember(displayMessages, compactionSummaryIds) {
-        displayMessages.filterNot { it.id in compactionSummaryIds }
+    // 排队消息不渲染气泡：AI 还在跑，这条还没发出去。
+    //
+    // 判据用**内存队列**（messageQueue）而不是 `msg.queued`：后者是落库字段，
+    // 而 AI 一轮结束 `isSending` 变 false 时会用库里数据重建 messages
+    //（见 `observeMessagesForConversation`）——库里只要残留一行 queued=true，
+    // 这条消息就被永久隐藏（用户报的「队列消息在回复结束后不显示」）。
+    // 队列是会话级内存态，消费时从队首弹出，弹出即显示，不依赖库。
+    val visibleMessages = remember(displayMessages, compactionSummaryIds, uiState.messageQueue) {
+        val queuedIds = uiState.messageQueue.toHashSet()
+        displayMessages.filterNot { it.id in compactionSummaryIds || it.id in queuedIds }
     }
     val displayGroups = remember(visibleMessages, streamingMsgId, uiState.thinkingSegments) {
         groupMessages(visibleMessages, streamingMsgId, uiState.thinkingSegments)
@@ -1323,22 +1331,6 @@ fun AgentConsoleScreen(
                                             chatLinkTarget = path to line
                                         }
                                     )
-                                    // 排队中的消息：AI 还在跑，本条尚未发出去。
-                                    // 必须明确标出来，否则用户以为消息丢了（历史行为：入队不建气泡，
-                                    // 直到消费才出现；按停止则彻底消失）。
-                                    if (msg.queued) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth().padding(end = 12.dp, top = 2.dp),
-                                            horizontalArrangement = Arrangement.End,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                "排队中，等待发送",
-                                                color = TextSecondary,
-                                                fontSize = 10.sp
-                                            )
-                                        }
-                                    }
                                 }
                                 is MsgGroup.Thinking -> {
 ThinkingBlock(
@@ -4036,8 +4028,12 @@ internal const val REASONING_COLLAPSE_LINE_LIMIT = 8
  * 耗时文案：<60s 直接报秒，超过则进位为「X 分 Y 秒」。
  * 一直报「用时 1234秒」不好读。
  */
-private fun formatElapsed(sec: Int): String =
-    if (sec < 60) "${sec}秒" else "${sec / 60}分${sec % 60}秒"
+private fun formatElapsed(tenths: Int): String {
+    val t = tenths.coerceAtLeast(0)
+    // 手拼而不是 String.format：后者受 Locale 影响，部分区域会把小数点写成逗号。
+    return if (t < 600) "${t / 10}.${t % 10}秒"
+    else "${t / 600}分${(t % 600) / 10}.${t % 10}秒"
+}
 
 
 /**
@@ -4330,18 +4326,19 @@ private fun ThinkingBlock(
     // 多段思考（思考→工具→再思考）各查各的 timing，因此各显示各自的用时，
     // 而不是从任务开头累加（那需要整轮的 thinkingStartedAt，语义不同）。
     //
-    // 每秒重算：仅在该段**未结束**时跳秒；已结束则显示定格值，不再变化。
-    val elapsedSec = remember(msgId) { mutableIntStateOf(timing?.elapsedSec() ?: 0) }
+    // 每 100ms 重算（显示精度 0.1s）：仅在该段**未结束**时刷新；已结束则定格，不再变化。
+    // `mutableIntStateOf` 同值写入不触发重组，所以真正重组的次数就是数值变化的次数。
+    val elapsedTenths = remember(msgId) { mutableIntStateOf(timing?.elapsedTenths() ?: 0) }
     LaunchedEffect(msgId, timing) {
         if (timing == null) {
-            elapsedSec.intValue = 0
+            elapsedTenths.intValue = 0
             return@LaunchedEffect
         }
-        elapsedSec.intValue = timing.elapsedSec()
+        elapsedTenths.intValue = timing.elapsedTenths()
         if (timing.finished) return@LaunchedEffect   // 已结束：定格，不跳秒
         while (true) {
-            kotlinx.coroutines.delay(1000)
-            elapsedSec.intValue = timing.elapsedSec()
+            kotlinx.coroutines.delay(100)
+            elapsedTenths.intValue = timing.elapsedTenths()
         }
     }
 
@@ -4397,16 +4394,16 @@ private fun ThinkingBlock(
                 )
                 Spacer(Modifier.width(6.dp))
                 // 有计时才报时长：
-                // - 未结束（该段还在跑）→「正在思考（12秒）」
-                // - 已结束 →「思考过程用时 23秒」（定格值，不跳秒）
+                // - 未结束（该段还在跑）→「正在思考（12.3秒）」
+                // - 已结束 →「思考过程用时 23.4秒」（定格值，不跳秒）
                 // - 无计时（历史消息）→ 只显示「思考过程」，不硬报「0秒」
                 //   （那是假数据，也让人误以为思考是瞬时的）。
                 val hasTiming = timing != null
                 Text(
                     text = when {
                         timing == null -> "思考过程"
-                        !timing.finished -> "正在思考（${formatElapsed(elapsedSec.intValue)}）"
-                        else -> "思考过程用时 ${formatElapsed(elapsedSec.intValue)}"
+                        !timing.finished -> "正在思考（${formatElapsed(elapsedTenths.intValue)}）"
+                        else -> "思考过程用时 ${formatElapsed(elapsedTenths.intValue)}"
                     },
                     color = TextSecondary,
                     fontSize = fontSize,

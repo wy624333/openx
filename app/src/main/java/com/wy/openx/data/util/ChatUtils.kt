@@ -98,6 +98,12 @@ object ChatUtils {
         // 20 万字≈几百页，正常回复与思考链远远到不了；到了这个量级的内容本来就是粘贴的文件或转储，
         // 拆不拆思考块对可读性没意义，而代价是把堆顶穿。
         if (content.length > MAX_THINK_SCAN_CHARS) return Pair(content, "")
+        // 含反引号（代码）时走扫描版：代码里的 `<think>` / `</think>` 是**字面量**，
+        // 而 `THINK_CAPTURE` 是非贪婪的，它在遇到的**第一个** `</think` 处就闭合，
+        // 哪怕那个字面量只是思考里的一段示例代码或行内引用——后半段思考会整段漏成正文
+        // （用户报的「思考内容跑出来」）。正则无法感知「这个位置在代码块里」，只能自己扫。
+        // 不含反引号时标签一定都是真的，走原正则快路径（零额外开销）。
+        if (content.indexOf('`') >= 0) return scanExtract(content)
         // 单遍扫描同时产出「思考」与「剔除后的正文」。
         //
         // 旧写法是 findAll（一遍）+ replace(THINK_CAPTURE)（又一遍 + 全量拷贝）
@@ -131,6 +137,90 @@ object ChatUtils {
         val stripped = if (LONE_CLOSE_TAG.containsMatchIn(rest)) rest.toString().replace(LONE_CLOSE_TAG, "") else rest.toString()
         return Pair(stripped.trim(), thinking.toString())
     }
+
+    /**
+     * 含代码（反引号）时的解析：手动单遍扫描，**跳过代码区间里的标签字面量**。
+     *
+     * 为什么不能用正则：`THINK_CAPTURE` 是非贪婪的，在遇到的第一个 `</think` 处就闭合，
+     * 哪怕那个字面量只是思考里的一段示例代码或行内引用。正则无法感知「这个位置在代码块里」，
+     * 只能在扫描时自己维护代码状态。
+     *
+     * 代码状态规则：
+     *  - ``` 围栏内标签一律当普通文本（流式中围栏常未闭合，剩余部分本就都在代码里）；
+     *  - `行内代码` 只在**同一行内**配对，未闭合不吞后续内容——否则流式中一个孤立的反引号
+     *    会把后面整段内容都当成代码。
+     */
+    private fun scanExtract(content: String): Pair<String, String> {
+        val thinking = StringBuilder()
+        var rest: StringBuilder? = null
+        var last = 0            // 已归属文本的截止位置
+        var firstSeg = true     // 还没写入过思考段（决定段间要不要补换行）
+        var inThink = false
+        var fence = false
+        var inline = false
+        var i = 0
+        while (i < content.length) {
+            val c = content[i]
+            if (c == '`') {
+                if (content.startsWith("```", i)) {
+                    fence = !fence
+                    if (!fence) inline = false
+                    i += 3
+                } else {
+                    if (!fence) inline = !inline
+                    i++
+                }
+                continue
+            }
+            if (c == '\n') {
+                if (!fence) inline = false
+                i++
+                continue
+            }
+            if (c == '<' && !fence && !inline) {
+                val m = THINK_TAG.matchAt(content, i)
+                if (m != null) {
+                    val closing = m.groups[1]?.value == "/"
+                    if (closing == inThink) {
+                        // 配对：开标签开始一段思考，闭标签收尾一段思考
+                        if (inThink) {
+                            if (!firstSeg) thinking.append('\n')
+                            firstSeg = false
+                            thinking.append(content.substring(last, i).trim())
+                        } else {
+                            val sb = rest ?: StringBuilder(content.length).also { rest = it }
+                            sb.append(content, last, i)
+                        }
+                        inThink = !inThink
+                        i = m.range.last + 1
+                        last = i
+                        continue
+                    }
+                    // 不配对：正文里的孤立闭标签剥掉；思考内的开标签当普通文本
+                    if (!inThink) {
+                        val sb = rest ?: StringBuilder(content.length).also { rest = it }
+                        sb.append(content, last, i)
+                        i = m.range.last + 1
+                        last = i
+                        continue
+                    }
+                }
+            }
+            i++
+        }
+        if (inThink) {
+            // 未闭合（流式中）：剩余全算思考
+            if (!firstSeg) thinking.append('\n')
+            thinking.append(content.substring(last).trim())
+        } else {
+            val sb = rest ?: StringBuilder(content.length).also { rest = it }
+            sb.append(content, last, content.length)
+        }
+        return Pair(rest?.toString()?.trim().orEmpty(), thinking.toString().trim())
+    }
+
+    /** 开/闭 think 标签（group1 = "/" 表示闭标签）。 */
+    private val THINK_TAG = Regex("<(/?)(think(?:ing)?(?::[A-Za-z0-9_\\-]*)?)>")
 
     /**
      * 超过此长度的 content 不做 think 标签解析（只当正文），避免双份等长副本把堆顶穿。
