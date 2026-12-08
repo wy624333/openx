@@ -662,6 +662,40 @@ fun AgentConsoleScreen(
     val displayGroups = remember(visibleMessages, streamingMsgId, uiState.thinkingSegments) {
         groupMessages(visibleMessages, streamingMsgId, uiState.thinkingSegments)
     }
+    // 右侧轮次导航条的锚点：只拿**用户消息**当一轮的起点（AI 的工具调用/思考不构成一轮）。
+    //
+    // OpenX 一次性加载会话全部消息（无分页），所以直接从 displayGroups 算出即可，
+    // 不需要像 AiCode 那样再加一条轻量投影查询。
+    // 压缩锚点与旧摘要行同样是 USER 角色，但它们不是用户发出的内容，排除。
+    val turnMarkers = remember(displayGroups) {
+        displayGroups.mapIndexedNotNull { index, g ->
+            if (g is MsgGroup.Single && g.msg.role == MessageRole.USER) {
+                val c = g.msg.content
+                if (c == COMPACTION_MARKER || c.startsWith(SUMMARY_PREFIX)) {
+                    null
+                } else {
+                    TurnMarker(
+                        messageId = g.msg.id,
+                        time = g.msg.time,
+                        preview = turnMarkerPreview(c),
+                        groupIndex = index
+                    )
+                }
+            } else null
+        }
+    }
+    // 当前读到的那一轮 = 首个可见项之前最近的一条用户消息；只用于高亮与轮盘初始选中项。
+    val turnCurrentIndex by remember(turnMarkers) {
+        derivedStateOf {
+            if (turnMarkers.isEmpty()) return@derivedStateOf 0
+            val first = listState.firstVisibleItemIndex
+            var idx = 0
+            for (i in turnMarkers.indices) {
+                if (turnMarkers[i].groupIndex <= first) idx = i else break
+            }
+            idx
+        }
+    }
     // 检查最后一项底部是否真的靠近视口底部，
     // 避免用户在超长 thinking 区域（最后一项中部）被误判为"在底部"而触发强制跟随。
     val isAtBottom by remember {
@@ -1527,6 +1561,19 @@ ThinkingBlock(
                             }
                     }
                 }
+
+                // 右缘轮次导航条：叠在消息区之上（zIndex 与横屏顶栏/输入框同层）。
+                // 只占右缘一条窄带，右侧 contentPadding 已留出 TURN_NAV_WIDTH，不压气泡。
+                TurnNavigator(
+                    markers = turnMarkers,
+                    currentIndex = turnCurrentIndex,
+                    onSeek = { marker ->
+                        // 跳走即退出贴底跟随，否则运行中的跟随逻辑会把视口拉回底部。
+                        scrollState.userPulledUp = true
+                        scope.launch { listState.scrollToItem(marker.groupIndex, 0) }
+                    },
+                    modifier = Modifier.fillMaxSize().zIndex(2f)
+                )
 
                 // ── 需求6：横屏把顶栏与输入框叠在消息区上方 ──
                 // 两者只占右栏右半（左栏被折叠时占满），空白侧因此透出下方滚动的聊天消息。

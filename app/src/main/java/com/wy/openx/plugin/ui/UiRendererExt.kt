@@ -406,6 +406,34 @@ private fun RenderTabs(node: UiNode, ctx: UiRenderContext, m: Modifier) {
  * 把"图标 + 标题 + 副标题 + 尾部"这套最常见的组合做成一个组件 ——
  * 否则插件每写一个列表行都要手搓一层 Row/Column，代码又长又容易对不齐。
  */
+/**
+ * ListItem 的 title + subtitle 文本。
+ *
+ * 拆出来是因为外层要按需包 SelectionContainer（长按选复制），
+ * 而 SelectionContainer 里只能放一个 @Composable 块。
+ */
+@Composable
+private fun ListItemTexts(node: UiNode) {
+    Text(
+        node.str("title"),
+        color = UiTheme.colorOr(node.color("titleColor"), TextPrimary),
+        fontSize = node.num("fontSize", 14f).sp,
+        fontWeight = if (node.bool("bold")) FontWeight.Bold else FontWeight.Normal,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+    )
+    node.strOrNull("subtitle")?.let {
+        Spacer(Modifier.height(2.dp))
+        Text(
+            it,
+            color = TextSecondary,
+            fontSize = 11.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
 @Composable
 private fun RenderListItem(node: UiNode, ctx: UiRenderContext, m: Modifier) {
     val clickable = node.actionId("onClick") != null
@@ -443,24 +471,7 @@ private fun RenderListItem(node: UiNode, ctx: UiRenderContext, m: Modifier) {
         }
 
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                node.str("title"),
-                color = UiTheme.colorOr(node.color("titleColor"), TextPrimary),
-                fontSize = node.num("fontSize", 14f).sp,
-                fontWeight = if (node.bool("bold")) FontWeight.Bold else FontWeight.Normal,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            node.strOrNull("subtitle")?.let {
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    it,
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            ListItemTexts(node)
         }
 
         node.strOrNull("trailingText")?.let {

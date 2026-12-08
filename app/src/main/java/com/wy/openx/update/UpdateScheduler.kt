@@ -16,23 +16,50 @@ object UpdateScheduler {
 
     private const val PREFS = "openx_update"
     private const val KEY_LAST_CHECK_AT = "last_check_at"
+    private const val KEY_LAST_FAIL_AT = "last_fail_at"
     private const val KEY_SKIPPED_CODE = "skipped_version_code"
 
-    private const val INTERVAL_MS = 24L * 60 * 60 * 1000
+    /** 失败后的重试退避：避免断网时每次启动都白等一次超时，又不至于锁死一整天。 */
+    private const val RETRY_BACKOFF_MS = 30L * 60 * 1000
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    /** 距上次检查是否已满 24 小时（从未检查过也算到期）。 */
+    /**
+     * 今天是否还没检查过（按**自然日**，不是滚动 24 小时）。
+     *
+     * 旧实现是「距上次满 24 小时」，导致晚上 21 点查过一次后，第二天早上 9 点启动
+     * 距上次只有 12 小时，判定为未到期——用户看到的现象就是「今天启动没查更新」。
+     * 改成比自然日：只要跨天就允许再查一次。
+     */
     fun isDue(context: Context): Boolean {
+        val now = System.currentTimeMillis()
+        val lastFail = prefs(context).getLong(KEY_LAST_FAIL_AT, 0L)
+        if (lastFail > 0L && now - lastFail < RETRY_BACKOFF_MS) return false
         val last = prefs(context).getLong(KEY_LAST_CHECK_AT, 0L)
-        return System.currentTimeMillis() - last >= INTERVAL_MS
+        if (last <= 0L) return true
+        return dayIndex(now) > dayIndex(last)
     }
 
-    /** 记录本次检查时间。失败也算查过——否则断网时会每次启动都重试，白等一次超时。 */
+    /** 本地时区的「天序号」，用于判断是否跨天。 */
+    private fun dayIndex(ms: Long): Long {
+        val cal = java.util.Calendar.getInstance()
+        cal.timeInMillis = ms
+        return cal.get(java.util.Calendar.YEAR) * 1000L + cal.get(java.util.Calendar.DAY_OF_YEAR)
+    }
+
+    /** 记录本次成功检查时间，并清掉失败退避。 */
     fun markChecked(context: Context) {
         prefs(context).edit()
             .putLong(KEY_LAST_CHECK_AT, System.currentTimeMillis())
+            .remove(KEY_LAST_FAIL_AT)
+            .apply()
+    }
+
+    /** 记录本次检查失败（只影响重试退避，不影响「今天已查」）。 */
+    private fun markFailed(context: Context) {
+        prefs(context).edit()
+            .putLong(KEY_LAST_FAIL_AT, System.currentTimeMillis())
             .apply()
     }
 
@@ -52,8 +79,13 @@ object UpdateScheduler {
     suspend fun checkIfDue(context: Context): UpdateChecker.Release? {
         if (!isDue(context)) return null
         val release = UpdateChecker.fetchLatest()
+        if (release == null) {
+            // 失败不占「今天已查」的名额，只走 30 分钟退避：网络恢复后当天还能补查。
+            markFailed(context)
+            return null
+        }
         markChecked(context)
-        if (release == null || !release.isNewer) return null
+        if (!release.isNewer) return null
         if (release.versionCode <= skippedVersionCode(context)) return null
         return release
     }

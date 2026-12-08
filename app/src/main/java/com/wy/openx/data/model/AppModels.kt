@@ -260,6 +260,8 @@ data class AppSettings(
      */
     val parallelToolCalls: Boolean = true,
     val showLogs: Boolean = true,
+    /** 启动时自动检查更新（每天一次）。关掉后只能手动点版本行检查。 */
+    val autoCheckUpdate: Boolean = true,
     /**
      * 上下文压缩阈值是否跟随系统默认（90%）。移植自 rc7「上下文压缩」设置：
      * - true（默认）：始终按 90% 触发（等价 rc7 的「使用默认」开关开启）；

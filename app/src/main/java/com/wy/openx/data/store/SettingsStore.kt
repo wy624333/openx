@@ -34,6 +34,7 @@ class SettingsStore(private val context: Context) {
             autoToolCall = prefs[Keys.autoToolCall] ?: true,
             parallelToolCalls = prefs[Keys.parallelToolCalls] ?: true,
             showLogs = prefs[Keys.showLogs] ?: true,
+            autoCheckUpdate = prefs[Keys.autoCheckUpdate] ?: true,
             compactUseDefault = prefs[Keys.compactUseDefault] ?: true,
             selectedApiPreset = prefs[Keys.selectedApiPreset] ?: "SiliconFlow",
             selectedProviderId = prefs[Keys.selectedProviderId] ?: "",
@@ -150,6 +151,7 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.autoToolCall] = settings.autoToolCall
             prefs[Keys.parallelToolCalls] = settings.parallelToolCalls
             prefs[Keys.showLogs] = settings.showLogs
+            prefs[Keys.autoCheckUpdate] = settings.autoCheckUpdate
             prefs[Keys.compactUseDefault] = settings.compactUseDefault
             prefs[Keys.selectedApiPreset] = settings.selectedApiPreset
             prefs[Keys.selectedProviderId] = settings.selectedProviderId
@@ -263,6 +265,7 @@ class SettingsStore(private val context: Context) {
         val autoToolCall = booleanPreferencesKey("auto_tool_call")
         val parallelToolCalls = booleanPreferencesKey("parallel_tool_calls")
         val showLogs = booleanPreferencesKey("show_logs")
+        val autoCheckUpdate = booleanPreferencesKey("auto_check_update")
         val compactUseDefault = booleanPreferencesKey("compact_use_default")
         val selectedApiPreset = stringPreferencesKey("selected_api_preset")
         val selectedProviderId = stringPreferencesKey("selected_provider_id")

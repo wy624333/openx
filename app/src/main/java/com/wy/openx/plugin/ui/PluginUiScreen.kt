@@ -115,6 +115,22 @@ fun PluginUiScreen(
     var showDebug by remember { mutableStateOf(false) }
     var debugText by remember { mutableStateOf("") }
 
+    // 页内 toast。
+    // 不能只靠外部注入的 onToast（实际是 vm.showToast）：它只写 uiState.toast，
+    // 而那个字段只有聊天页 AgentConsoleScreen 会渲染，插件页没有 toast UI，
+    // 于是在插件里调 ctx.showToast 什么也看不到（真机踩过：复制成功但毫无反馈）。
+    // 这里自己维护一份页内状态，两边都发：外部那份保留，宿主以后在别处渲染也不会丢。
+    var localToast by remember { mutableStateOf<String?>(null) }
+    var toastJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val showLocalToast: (String) -> Unit = { msg ->
+        localToast = msg
+        toastJob?.cancel()
+        toastJob = scope.launch {
+            kotlinx.coroutines.delay(2000)
+            localToast = null
+        }
+    }
+
     // ---- 选择器：把「启动 launcher → 等回调」桥成挂起函数 ----
     val pickPromise = remember { UriPromise() }
     val savePromise = remember { UriPromise() }
@@ -167,7 +183,10 @@ fun PluginUiScreen(
             plugin = plugin,
             store = store,
             toolRegistry = toolRegistry,
-            onToast = onToast,
+            onToast = { msg ->
+                showLocalToast(msg)
+                onToast(msg)
+            },
             onServiceChanged = onServiceChanged,
             onRerenderRequest = {
                 // 两条调用来源的线程不同：useState setter 走渲染所在的后台线程，
@@ -232,6 +251,7 @@ fun PluginUiScreen(
     }
 
     var showRisky by remember { mutableStateOf(false) }
+    androidx.compose.foundation.layout.Box(Modifier.fillMaxSize()) {
     ModalNavigationDrawer(
         drawerState = drawerState,
         // 插件页自身就有上下滚动和横向手势，关闭状态下再挂一层边缘滑动手势会互相抢。
@@ -402,6 +422,31 @@ fun PluginUiScreen(
                     }
                 }
             }
+            }
+        }
+    }
+
+        // 页内 toast：叠在最上层，不参与布局。
+        // 位置偏下但避开底部安全区，样式与聊天页保持一致。
+        androidx.compose.animation.AnimatedVisibility(
+            visible = localToast != null,
+            enter = androidx.compose.animation.fadeIn() +
+                androidx.compose.animation.slideInVertically { it / 2 },
+            exit = androidx.compose.animation.fadeOut() +
+                androidx.compose.animation.slideOutVertically { it / 2 },
+            modifier = Modifier.align(androidx.compose.ui.Alignment.BottomCenter).padding(bottom = 72.dp)
+        ) {
+            androidx.compose.material3.Surface(
+                shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
+                color = androidx.compose.ui.graphics.Color(0xFF333333),
+                shadowElevation = 4.dp
+            ) {
+                Text(
+                    localToast ?: "",
+                    color = androidx.compose.ui.graphics.Color.White,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                )
             }
         }
     }

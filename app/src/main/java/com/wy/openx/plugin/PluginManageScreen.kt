@@ -688,6 +688,9 @@ private fun PluginConfigTab(
     var autoStart by remember(plugin.manifest.id) {
         mutableStateOf(PluginOverlayWindow.isAutoStartEnabled(ctx, plugin))
     }
+    var serviceAutoStart by remember(plugin.manifest.id) {
+        mutableStateOf(PluginServiceAutoStart.isEnabled(ctx, plugin.manifest))
+    }
     // 有没有真正的 HTTP 服务：没声明 service、或没给 SERVER 权限的是「脚本自管进程」型，
     // 这类插件 port 恒为 0，不能说「运行中 127.0.0.1:0」，也不能提「默认端口」。
     val hasService = plugin.manifest.service.isNotBlank()
@@ -791,6 +794,36 @@ private fun PluginConfigTab(
                     shape = RoundedCornerShape(10.dp)
                 ) {
                     Text("打开配置界面", color = Accent, fontSize = 13.sp)
+                }
+            }
+        }
+
+        // 服务自启开关：只给有 service 脚本的插件看
+        if (hasService) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("打开 App 时自动启动服务", color = TextPrimary, fontSize = 13.sp)
+                        Text(
+                            "每次打开 OpenX 会在后台把服务拉起，不用手动点启动。" +
+                                "App 被系统杀掉后不会自己重启。",
+                            color = TextSecondary, fontSize = 11.sp, lineHeight = 15.sp
+                        )
+                    }
+                    Switch(
+                        checked = serviceAutoStart,
+                        onCheckedChange = {
+                            serviceAutoStart = it
+                            PluginServiceAutoStart.setEnabled(ctx, plugin.manifest.id, it)
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White, checkedTrackColor = Accent,
+                            uncheckedThumbColor = TextSecondary, uncheckedTrackColor = Border
+                        )
+                    )
                 }
             }
         }

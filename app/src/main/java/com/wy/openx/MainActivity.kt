@@ -118,7 +118,9 @@ class MainActivity : ComponentActivity() {
             // 每日一次检查更新：启动后延迟几秒，不与首屏渲染、插件扫描抢资源
             androidx.compose.runtime.LaunchedEffect(Unit) {
                 kotlinx.coroutines.delay(3000)
-                updateNotice = com.wy.openx.update.UpdateScheduler.checkIfDue(this@MainActivity)
+                if (vm.uiState.settings.autoCheckUpdate) {
+                    updateNotice = com.wy.openx.update.UpdateScheduler.checkIfDue(this@MainActivity)
+                }
             }
             androidx.compose.runtime.LaunchedEffect(Unit) {
                 if (hiddenBrowserHost.parent == null) {
@@ -666,7 +668,11 @@ private fun AppPageHost(vm: MainViewModel, page: AppScreen, exitApp: () -> Unit)
                     }
                     AppScreen.About -> {
                         com.wy.openx.ui.screen.AboutScreen(
-                            onBack = { vm.backToSettings() }
+                            onBack = { vm.backToSettings() },
+                            autoCheckUpdate = vm.uiState.settings.autoCheckUpdate,
+                            onAutoCheckUpdateChange = { on ->
+                                vm.updateSettings(vm.uiState.settings.copy(autoCheckUpdate = on))
+                            }
                         )
                     }
                     AppScreen.StorageUsage -> {

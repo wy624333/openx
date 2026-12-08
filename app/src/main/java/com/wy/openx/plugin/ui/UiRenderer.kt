@@ -76,6 +76,20 @@ import com.wy.openx.ui.theme.TextSecondary
 /** 自行掌管内衬的容器：外层 padding 交给内层容器施加，避免叠加。 */
 private val PADDED_CONTAINERS = setOf("card", "surface")
 
+/**
+ * 当前是否在 Lazy 容器（LazyColumn/Row/Grid）内部。
+ *
+ * 用来**自动关掉**文本长按选择：SelectionContainer 包 Lazy 列表会崩。
+ * Lazy 会回收离屏 item，其 selectable 随之从 selection registry 注销，
+ * 而 SelectionManager 仍持有那些 id；拖动跨多行选择时
+ * MultiWidgetSelectionDelegate.getDirectionById 对已注销 id 调 LongIntMap.get
+ * 抛 NoSuchElementException（Cannot find value for key N），main 线程直接崩。
+ * 这是 Compose foundation 的已知缺陷（LogSheet.kt / FileTreeDrawer.kt 都绕开过）。
+ * 所以 Lazy 内部一律不包 SelectionContainer；确实需要选择时，插件应把内容
+ * 合并成单个 text，或在 Lazy 外用 `selectionContainer` 包住。
+ */
+internal val LocalInLazyList = androidx.compose.runtime.compositionLocalOf { false }
+
 /** 渲染上下文：把"动作回调"和"状态读写"传给每个节点。 */
 class UiRenderContext(
     /**
@@ -321,16 +335,25 @@ fun RenderUiNode(node: UiNode, ctx: UiRenderContext, modifier: Modifier = Modifi
                 .height((node.numOrNull("height") ?: 0f).dp)
         )
 
-        "lazycolumn", "lazy_column" -> LazyColumn(modifier = m) {
-            itemsIndexed(node.children) { _, child -> RenderUiNode(child, ctx) }
+        "lazycolumn", "lazy_column" -> androidx.compose.runtime.CompositionLocalProvider(
+            LocalInLazyList provides true
+        ) {
+            LazyColumn(modifier = m) {
+                itemsIndexed(node.children) { _, child -> RenderUiNode(child, ctx) }
+            }
         }
 
-        "lazyrow", "lazy_row" -> androidx.compose.foundation.lazy.LazyRow(modifier = m) {
-            itemsIndexed(node.children) { _, child -> RenderUiNode(child, ctx) }
+        "lazyrow", "lazy_row" -> androidx.compose.runtime.CompositionLocalProvider(
+            LocalInLazyList provides true
+        ) {
+            androidx.compose.foundation.lazy.LazyRow(modifier = m) {
+                itemsIndexed(node.children) { _, child -> RenderUiNode(child, ctx) }
+            }
         }
 
         // 网格："columns" 给整数（固定列数）或 "auto"（按最小宽度自适应）
         "lazyverticalgrid", "lazy_vertical_grid", "lazygrid", "lazy_grid", "grid", "gridview" ->
+            androidx.compose.runtime.CompositionLocalProvider(LocalInLazyList provides true) {
             LazyVerticalGrid(
                 columns = if (node.str("columns") == "auto") {
                     GridCells.Adaptive((node.numOrNull("minCellWidth") ?: 120f).dp)
@@ -342,6 +365,7 @@ fun RenderUiNode(node: UiNode, ctx: UiRenderContext, modifier: Modifier = Modifi
                 horizontalArrangement = Arrangement.spacedBy((node.numOrNull("spacing") ?: 8f).dp)
             ) {
                 gridItems(node.children) { child -> RenderUiNode(child, ctx) }
+            }
             }
 
         "card" -> Surface(
@@ -399,16 +423,45 @@ fun RenderUiNode(node: UiNode, ctx: UiRenderContext, modifier: Modifier = Modifi
         }
 
         // ---------------------------------------------------------- 文本
-        "text" -> Text(
-            text = node.str("text"),
-            modifier = m,
-            color = UiTheme.colorOr(node.color("color"), TextPrimary),
-            fontSize = node.num("fontSize", 14f).sp,
-            fontWeight = if (node.bool("bold")) FontWeight.Bold else FontWeight.Normal,
-            textAlign = textAlign(node.str("textAlign")),
-            maxLines = node.int("maxLines", Int.MAX_VALUE),
-            overflow = TextOverflow.Ellipsis
-        )
+        // selectable：长按可选中复制。默认开启，但在 Lazy 列表内自动关闭
+        // （SelectionContainer 包 Lazy 会因离屏回收而崩溃，见 LocalInLazyList 注释）。
+        // 显式传 false 可关掉。
+        "text" -> {
+            val body: @Composable () -> Unit = {
+                Text(
+                    text = node.str("text"),
+                    modifier = m,
+                    color = UiTheme.colorOr(node.color("color"), TextPrimary),
+                    fontSize = node.num("fontSize", 14f).sp,
+                    fontWeight = if (node.bool("bold")) FontWeight.Bold else FontWeight.Normal,
+                    textAlign = textAlign(node.str("textAlign")),
+                    maxLines = node.int("maxLines", Int.MAX_VALUE),
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (node.bool("selectable", true) && !LocalInLazyList.current) {
+                androidx.compose.foundation.text.selection.SelectionContainer { body() }
+            } else {
+                body()
+            }
+        }
+
+        // 把一组子节点包进同一个 SelectionContainer：跨多个 Text 连续选择。
+        // 仅在非 Lazy 场景使用（Lazy 内会崩，见 LocalInLazyList 注释）。
+        "selectioncontainer", "selection_container", "selectable" -> {
+            if (LocalInLazyList.current) {
+                // Lazy 内部不包，直接渲染子节点
+                androidx.compose.foundation.layout.Column(modifier = m) {
+                    node.children.forEach { RenderUiNode(it, ctx) }
+                }
+            } else {
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    androidx.compose.foundation.layout.Column(modifier = m) {
+                        node.children.forEach { RenderUiNode(it, ctx) }
+                    }
+                }
+            }
+        }
 
         // ---------------------------------------------------------- 输入
         "textfield", "text_field", "outlinedtextfield" -> {

@@ -30,8 +30,12 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Feedback
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -64,7 +68,11 @@ import kotlinx.coroutines.launch
  * 下载 APK 并拉起系统安装器（下载走镜像回退，见 [UpdateChecker]）。
  */
 @Composable
-fun AboutScreen(onBack: () -> Unit) {
+fun AboutScreen(
+    onBack: () -> Unit,
+    autoCheckUpdate: Boolean = true,
+    onAutoCheckUpdateChange: (Boolean) -> Unit = {}
+) {
     val context = LocalContext.current
     val appIcon = remember { loadAppIconBitmap(context) }
     val scope = rememberCoroutineScope()
@@ -206,6 +214,28 @@ fun AboutScreen(onBack: () -> Unit) {
                     if (target != null && target.isNewer) startDownload(target) else checkUpdate()
                 }
             )
+            RowDivider()
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Outlined.Refresh, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(10.dp))
+                Text("自动检查更新", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                Spacer(Modifier.weight(1f))
+                Switch(
+                    checked = autoCheckUpdate,
+                    onCheckedChange = onAutoCheckUpdateChange,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                        checkedTrackColor = Accent,
+                        uncheckedThumbColor = TextSecondary,
+                        uncheckedTrackColor = Border
+                    )
+                )
+            }
 
             Spacer(Modifier.height(18.dp))
             GroupLabel("链接")

@@ -33,6 +33,7 @@ class OpenXApp : Application() {
         purgeLegacyUiStatePrefs()
         installCrashHandler()
         restorePluginOverlays()
+        restorePluginServices()
         cleanUpdateCache()
     }
 
@@ -59,6 +60,30 @@ class OpenXApp : Application() {
      * 具体条件（自启开关、上次是否显示状态、权限）都在
      * `PluginOverlayWindow.restoreAutoStart` 里判。
      */
+    /**
+     * 恢复「勾了自启的」插件服务。
+     *
+     * 与 [restorePluginOverlays] 同一套做法：放后台线程 + 延迟，不阻塞启动。
+     * 启动服务会跑插件的 onStart（可能起容器进程），必须离开主线程。
+     *
+     * 具体哪些插件要启、开关状态存在哪，都在 [PluginServiceAutoStart] 里判。
+     */
+    private fun restorePluginServices() {
+        Thread({
+            runCatching { Thread.sleep(2000) }
+            runCatching {
+                val store = com.wy.openx.plugin.PluginStore(this)
+                val started = com.wy.openx.plugin.PluginServiceAutoStart.restoreAll(this, store)
+                if (started.isNotEmpty()) {
+                    AppLogStore.info(
+                        "PluginService",
+                        "自启已拉起：${started.joinToString(", ")}"
+                    )
+                }
+            }.onFailure { AppLogStore.error("App", it.message ?: "恢复插件服务失败") }
+        }, "plugin-service-autostart").apply { isDaemon = true }.start()
+    }
+
     private fun restorePluginOverlays() {
         Thread({
             runCatching { Thread.sleep(1500) }

@@ -106,6 +106,19 @@ data class PluginManifest(
     @SerializedName("overlayAutoStart") val overlayAutoStart: Boolean? = null,
 
     /**
+     * 是否在 App 启动时自动启动该插件的 service。
+     *
+     * **默认 false**：自启是用户主动选择的事，插件不应该替用户决定。
+     * 用户可在插件详情页或插件面板用开关开启（存宿主 prefs，
+     * 见 [PluginServiceAutoStart]）；开了之后每次打开 App 会后台拉起服务，
+     * 进程被系统杀掉后不会自己重启（与浮窗自启同一边界）。
+     *
+     * 只对声明了 `service` 的插件生效。
+     * 可空是硬要求：Gson 不套用 Kotlin 默认值，没这个字段的旧插件会得到 null。
+     */
+    @SerializedName("serviceAutoStart") val serviceAutoStart: Boolean = false,
+
+    /**
      * 插件自带配色（十期主题定制）。key → `#hex`，可用 key：
      * `primary` / `surface`（或 `background`）/ `text` / `textSecondary` /
      * `border` / `error` / `success` / `warning`。

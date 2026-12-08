@@ -293,11 +293,13 @@ private fun RenderLazyColumn(node: UiNode, ctx: UiRenderContext, m: Modifier) {
     val items = node.children
     // height：嵌在外层滚动容器里时必须有固定高度，否则会撑满父容器
     val h = node.numOrNull("height")?.dp
-    LazyColumn(
-        modifier = if (h != null) m.height(h) else m,
-        verticalArrangement = Arrangement.spacedBy(node.numOrNull("spacing")?.dp ?: 8.dp)
-    ) {
-        items(items.size) { i -> RenderUiNode(items[i], ctx) }
+    androidx.compose.runtime.CompositionLocalProvider(LocalInLazyList provides true) {
+        LazyColumn(
+            modifier = if (h != null) m.height(h) else m,
+            verticalArrangement = Arrangement.spacedBy(node.numOrNull("spacing")?.dp ?: 8.dp)
+        ) {
+            items(items.size) { i -> RenderUiNode(items[i], ctx) }
+        }
     }
 }
 
@@ -305,11 +307,13 @@ private fun RenderLazyColumn(node: UiNode, ctx: UiRenderContext, m: Modifier) {
 private fun RenderLazyRow(node: UiNode, ctx: UiRenderContext, m: Modifier) {
     val items = node.children
     val h = node.numOrNull("height")?.dp
-    LazyRow(
-        modifier = if (h != null) m.height(h) else m,
-        horizontalArrangement = Arrangement.spacedBy(node.numOrNull("spacing")?.dp ?: 8.dp)
-    ) {
-        items(items.size) { i -> RenderUiNode(items[i], ctx) }
+    androidx.compose.runtime.CompositionLocalProvider(LocalInLazyList provides true) {
+        LazyRow(
+            modifier = if (h != null) m.height(h) else m,
+            horizontalArrangement = Arrangement.spacedBy(node.numOrNull("spacing")?.dp ?: 8.dp)
+        ) {
+            items(items.size) { i -> RenderUiNode(items[i], ctx) }
+        }
     }
 }
 

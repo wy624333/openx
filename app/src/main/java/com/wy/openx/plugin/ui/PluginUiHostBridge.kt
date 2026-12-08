@@ -80,6 +80,14 @@ class PluginUiHostBridge(
          * 所以**插件侧不要在 onClick 里直接 await**（见插件开发指南）。
          */
         private const val MAX_HTTP_TIMEOUT_SEC = 300L
+        /**
+         * `timeoutMs` 参数的允许下限。
+         *
+         * 插件传很小的值（比如探活用 500）时必须真的按它超时，否则服务僵死时
+         * 面板会卡到全局上限（300s）。真机踩过：网关进程活着但 /health 不响应，
+         * 探活请求挂住，整个面板点什么都没反应、返回也要等。
+         */
+        private const val MIN_HTTP_TIMEOUT_MS = 200L
     }
 
     private val gson = Gson()
@@ -282,9 +290,17 @@ class PluginUiHostBridge(
                 else -> return errorResult("不支持的 method：$method")
             }
 
+            // 超时：优先用插件传的 timeoutMs（夹在 [MIN, MAX] 之间），
+            // 没传才用全局上限。
+            // 之前完全忽略这个参数，导致插件写 timeoutMs: 500 探活时实际等 300 秒。
+            val timeoutMs = (opt["timeoutMs"] as? Number)?.toLong()?.coerceIn(
+                MIN_HTTP_TIMEOUT_MS,
+                MAX_HTTP_TIMEOUT_SEC * 1000
+            ) ?: (MAX_HTTP_TIMEOUT_SEC * 1000)
+
             // 单独建 client：插件请求的超时和宿主业务请求解耦
             val client = ProviderHttp.shortClient.newBuilder()
-                .callTimeout(MAX_HTTP_TIMEOUT_SEC, TimeUnit.SECONDS)
+                .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
                 .build()
 
             runBlocking {
@@ -456,6 +472,25 @@ class PluginUiHostBridge(
                     val port = com.wy.openx.plugin.PluginServiceManager.portOf(pluginId)
                     val requests = com.wy.openx.plugin.PluginServiceManager.requestCount(pluginId)
                     gson.toJson(mapOf("ok" to true, "running" to running, "port" to port, "requests" to requests))
+                }
+                // 自启开关。放在 serviceControl 里而不是新增一个 ctx 方法：
+                // 面板已经用它做启停，自启同属「服务生命周期」范畴。
+                // 不传 on 就是查询；传了 on 就是设置。
+                "autostart" -> {
+                    val installed = store.load().firstOrNull { it.manifest.id == pluginId }
+                        ?: return errorResult("插件不存在：$pluginId")
+                    val on = when (val raw = opt["on"]) {
+                        is Boolean -> raw
+                        is String -> raw.equals("true", ignoreCase = true)
+                        null -> null
+                        else -> null
+                    }
+                    if (on != null) {
+                        com.wy.openx.plugin.PluginServiceAutoStart.setEnabled(context, pluginId, on)
+                    }
+                    val enabled = com.wy.openx.plugin.PluginServiceAutoStart
+                        .isEnabled(context, installed.manifest)
+                    gson.toJson(mapOf("ok" to true, "enabled" to enabled))
                 }
                 "start" -> {
                     val installed = store.load()
