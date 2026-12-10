@@ -31,6 +31,12 @@ data class MessageEntity(
     val inputTokens: Int? = null,
     val cachedInputTokens: Int? = null,
     val timeMs: Long? = null,
+    /** 请求发出到首个内容块到达的毫秒数；null = 未采集（非流式/失败/旧数据）。 */
+    val firstTokenMs: Long? = null,
+    /** 正文首块到达时刻（思考闭合）；null = 未采集/无思考。 */
+    val firstContentMs: Long? = null,
+    /** 本条消息自身的生成窗口（正文末块 - 首块，毫秒）；null = 未采集。 */
+    val genMs: Long? = null,
     val toolCallId: String? = null,
     val toolName: String? = null,
     val toolArguments: String? = null,

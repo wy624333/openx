@@ -3,6 +3,7 @@ package com.wy.openx.browser
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -38,6 +39,8 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Public
@@ -53,6 +56,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -115,6 +119,7 @@ fun BrowserScreen(
     val state by browserManager.state.collectAsState()
     val activeTab = state.activeTab
     val scope = rememberCoroutineScope()
+    val ctx = androidx.compose.ui.platform.LocalContext.current
 
     var showTabsSheet by rememberSaveable { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -123,12 +128,36 @@ fun BrowserScreen(
     var showMenuSheet by rememberSaveable { mutableStateOf(false) }
     var showUaSheet by rememberSaveable { mutableStateOf(false) }
     var showFavoritesSheet by rememberSaveable { mutableStateOf(false) }
+    var showHistorySheet by rememberSaveable { mutableStateOf(false) }
+    var showClearCacheConfirm by rememberSaveable { mutableStateOf(false) }
+    var clearingCache by remember { mutableStateOf(false) }
     var nightMode by remember { mutableStateOf(browserManager.nightMode) }
     var devTools by remember { mutableStateOf(browserManager.devTools) }
     var uaMode by remember { mutableStateOf(browserManager.uaMode) }
     var customUaInput by rememberSaveable { mutableStateOf(browserManager.customUa) }
     // 自定义 UA 输入弹窗：与 UA 抽屉分开，点抽屉里的「自定义」时先收抽屉再开它（两个窗口叠着键盘避让会打架）
     var showCustomUaDialog by rememberSaveable { mutableStateOf(false) }
+
+    // 浏览器页面的返回键优先级：先关弹窗/抽屉，再退页面。
+    //
+    // 不能只依赖 ModalBottomSheet 自带的返回处理：宿主 MainActivity 在 Browser 页
+    // 注册了 `BackHandler { vm.openConsole() }`，弹窗一没拦住返回键就直接跳回聊天页，
+    // 看起来就是「打开历史记录后按返回没回到上一级」。这里显式按层级收口。
+    BackHandler(enabled = showClearCacheConfirm) { showClearCacheConfirm = false }
+    BackHandler(enabled = !showClearCacheConfirm && showHistorySheet) { showHistorySheet = false }
+    BackHandler(enabled = !showClearCacheConfirm && !showHistorySheet && showFavoritesSheet) {
+        showFavoritesSheet = false
+    }
+    BackHandler(enabled = !showClearCacheConfirm && !showHistorySheet && !showFavoritesSheet && showUaSheet) {
+        showUaSheet = false
+    }
+    BackHandler(enabled = !showClearCacheConfirm && !showHistorySheet && !showFavoritesSheet && !showUaSheet && showTabsSheet) {
+        showTabsSheet = false
+    }
+    BackHandler(
+        enabled = !showClearCacheConfirm && !showHistorySheet && !showFavoritesSheet &&
+            !showUaSheet && !showTabsSheet && showMenuSheet
+    ) { showMenuSheet = false }
 
     Scaffold(
         containerColor = BgPrimary,
@@ -338,7 +367,51 @@ fun BrowserScreen(
                 showMenuSheet = false
                 showFavoritesSheet = true
             },
+            historyCount = state.history.size,
+            onOpenHistory = {
+                showMenuSheet = false
+                showHistorySheet = true
+            },
+            onClearCache = {
+                showMenuSheet = false
+                showClearCacheConfirm = true
+            },
             onDismiss = { showMenuSheet = false }
+        )
+    }
+
+    // 历史记录抽屉。
+    if (showHistorySheet) {
+        HistorySheet(
+            history = state.history,
+            onOpen = { entry ->
+                showHistorySheet = false
+                scope.launch { browserManager.navigate(entry.url) }
+            },
+            onRemove = { url -> browserManager.removeHistory(url) },
+            onClearAll = { browserManager.clearHistory() },
+            onDismiss = { showHistorySheet = false }
+        )
+    }
+
+    // 清除缓存确认。
+    if (showClearCacheConfirm) {
+        ClearCacheDialog(
+            busy = clearingCache,
+            onConfirm = {
+                clearingCache = true
+                scope.launch {
+                    val ok = browserManager.clearCache()
+                    clearingCache = false
+                    showClearCacheConfirm = false
+                    android.widget.Toast.makeText(
+                        ctx,
+                        if (ok) "网页缓存已清除" else "清除缓存失败",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                }
+            },
+            onDismiss = { showClearCacheConfirm = false }
         )
     }
 
@@ -748,10 +821,13 @@ private fun BrowserMenuSheet(
     devTools: Boolean,
     uaMode: String,
     favoritesCount: Int,
+    historyCount: Int,
     onToggleNightMode: (Boolean) -> Unit,
     onToggleDevTools: (Boolean) -> Unit,
     onOpenUa: () -> Unit,
     onOpenFavorites: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onClearCache: () -> Unit,
     onDismiss: () -> Unit
 ) {
     ModalBottomSheet(
@@ -815,6 +891,35 @@ private fun BrowserMenuSheet(
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextSecondary)
             }
 
+            // 历史记录入口：与收藏夹并列，两者都是「看过/存过的网页」
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenHistory)
+                    .padding(vertical = 12.dp, horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Default.History,
+                    contentDescription = null,
+                    tint = Accent,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "历史记录", fontSize = 14.sp, color = TextPrimary)
+                    Text(
+                        text = if (historyCount > 0) "$historyCount 条记录" else "暂无浏览记录",
+                        fontSize = 12.sp,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextSecondary)
+            }
+
             Spacer(Modifier.height(12.dp))
             Text(text = "浏览器标识 (User-Agent)", fontSize = 12.sp, color = TextSecondary)
             Spacer(Modifier.height(4.dp))
@@ -845,6 +950,38 @@ private fun BrowserMenuSheet(
                     contentDescription = null,
                     tint = TextSecondary
                 )
+            }
+
+            // 清除缓存：破坏性动作单独一组，与上面的浏览类入口隔开
+            Spacer(Modifier.height(12.dp))
+            Text(text = "存储", fontSize = 12.sp, color = TextSecondary)
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onClearCache)
+                    .padding(vertical = 12.dp, horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Default.DeleteSweep,
+                    contentDescription = null,
+                    tint = Danger,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "清除缓存", fontSize = 14.sp, color = TextPrimary)
+                    Text(
+                        text = "清空网页缓存，不影响登录状态",
+                        fontSize = 12.sp,
+                        color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextSecondary)
             }
         }
     }
@@ -1078,3 +1215,185 @@ private val UA_OPTIONS = listOf(
     UaOption(BrowserSettingsStore.UA_IPAD, "苹果 iPad", "Tablet Safari (iPadOS)"),
     UaOption(BrowserSettingsStore.UA_CUSTOM, "自定义", "手动指定 User-Agent 字符串")
 )
+
+/**
+ * 历史记录抽屉：列出浏览过的网页，点条目重新打开、右侧删除单条、顶部清空全部。
+ *
+ * 与收藏夹的区别只在数据来源和文案，所以视觉上刻意做成同一套骨架。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HistorySheet(
+    history: List<BrowserHistoryEntry>,
+    onOpen: (BrowserHistoryEntry) -> Unit,
+    onRemove: (String) -> Unit,
+    onClearAll: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var confirmClear by remember { mutableStateOf(false) }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = Panel
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "历史记录（${history.size}）",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary,
+                    modifier = Modifier.weight(1f)
+                )
+                if (history.isNotEmpty()) {
+                    TextButton(onClick = { confirmClear = true }) {
+                        Text("清空", fontSize = 13.sp, color = Danger)
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+
+            if (history.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(120.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "还没有浏览记录，打开网页后会自动记录。",
+                        fontSize = 13.sp,
+                        color = TextSecondary
+                    )
+                }
+            } else {
+                LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
+                    items(history, key = { it.url }) { entry ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onOpen(entry) }
+                                .padding(vertical = 10.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.History,
+                                contentDescription = null,
+                                tint = TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = entry.title.ifBlank { entry.url },
+                                    fontSize = 14.sp,
+                                    color = TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${formatVisitedAt(entry.visitedAt)} · ${entry.url}",
+                                    fontSize = 11.sp,
+                                    color = TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(onClick = { onRemove(entry.url) }) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "删除这条记录",
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text("清空历史记录") },
+            text = {
+                Text(
+                    "将删除全部 ${history.size} 条浏览记录，此操作不可撤销。收藏夹不受影响。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClear = false
+                    onClearAll()
+                }) { Text("清空", color = Danger) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClear = false }) { Text("取消", color = TextSecondary) }
+            }
+        )
+    }
+}
+
+/**
+ * 把访问时间格式化成「刚刚 / N 分钟前 / N 小时前 / M月d日」。
+ *
+ * 不用 SimpleDateFormat 的 "yyyy-MM-dd HH:mm"：历史列表一行只有一行字的位置，
+ * 相对时间比绝对时间戳有用得多（用户判断的是「最近看过的」）。
+ */
+private fun formatVisitedAt(visitedAt: Long): String {
+    if (visitedAt <= 0L) return "未知时间"
+    val delta = System.currentTimeMillis() - visitedAt
+    val minute = 60_000L
+    val hour = 60 * minute
+    val day = 24 * hour
+    return when {
+        delta < minute -> "刚刚"
+        delta < hour -> "${delta / minute} 分钟前"
+        delta < day -> "${delta / hour} 小时前"
+        delta < 30 * day -> "${delta / day} 天前"
+        else -> {
+            val cal = java.util.Calendar.getInstance().apply { timeInMillis = visitedAt }
+            "${cal.get(java.util.Calendar.MONTH) + 1}月${cal.get(java.util.Calendar.DAY_OF_MONTH)}日"
+        }
+    }
+}
+
+/** 清除缓存确认。缓存清掉只是下次要重新下载，但仍值得确认一次，避免误触。 */
+@Composable
+private fun ClearCacheDialog(
+    busy: Boolean,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("清除缓存") },
+        text = {
+            Text(
+                "将清空网页缓存（图片、脚本等临时文件）。登录状态与 Cookie 不受影响，收藏和历史也不会删除。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary
+            )
+        },
+        confirmButton = {
+            if (busy) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), color = Accent)
+            } else {
+                TextButton(onClick = onConfirm) { Text("清除", color = Danger) }
+            }
+        },
+        dismissButton = {
+            if (!busy) TextButton(onClick = onDismiss) { Text("取消", color = TextSecondary) }
+        }
+    )
+}

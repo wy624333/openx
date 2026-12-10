@@ -9,7 +9,6 @@ import com.wy.openx.data.model.ConversationModel
 import com.wy.openx.data.model.PendingToolCallInfo
 import com.wy.openx.data.model.QuestionInfo
 import com.wy.openx.data.model.SkillPreset
-import com.wy.openx.data.model.StatModel
 import com.wy.openx.data.model.TaskItem
 import com.wy.openx.data.model.ToolCallModel
 import com.wy.openx.data.store.McpServerEntry
@@ -93,7 +92,6 @@ data class ConsoleUiState(
     /** 压缩折叠区：已折叠但仍可翻阅的历史消息（渲染在 [messages] 之上，不进模型请求）。 */
     val foldedMessages: List<ChatMessageModel> = emptyList(),
     val foldedExpanded: Boolean = false,
-    val stats: List<StatModel> = emptyList(),
     val tools: List<ToolCallModel> = emptyList(),
     val logs: List<LogEntry> = emptyList(),
     val settings: AppSettings = AppSettings(),

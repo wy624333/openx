@@ -77,6 +77,9 @@ fun ChatMessageModel.toLegacy() = ChatMessage(
     inputTokens = inputTokens,
     cachedInputTokens = cachedInputTokens,
     timeMs = timeMs,
+    firstTokenMs = firstTokenMs,
+    firstContentMs = firstContentMs,
+    genMs = genMs,
     toolName = toolName,
     toolResult = toolResult
 )

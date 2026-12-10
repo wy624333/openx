@@ -58,6 +58,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.ime
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Cached
 import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -185,6 +187,7 @@ import androidx.compose.material.icons.outlined.Schema
 // [PLUGIN-MOD] 插件管理入口图标
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Stars
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -342,6 +345,38 @@ private fun formatTokenCount(tokens: Long): String = when {
     tokens >= 1_000_000L -> "%.1fM".format(tokens / 1_000_000.0)
     tokens >= 1_000L -> "%.1fk".format(tokens / 1_000.0)
     else -> tokens.toString()
+}
+
+/**
+ * 首字耗时：不足 1s 用整数毫秒（更精确，且这个区间的差别对用户有意义），1s 起保留一位小数。
+ *
+ * 不用 String.format 的 %f：它跟系统 Locale 走，中文环境虽无小问题，
+ * 但德语/法语下小数点会变成逗号（"1,2s"），在紧凑的统计行里看着像分隔符。
+ */
+internal fun formatFirstToken(millis: Long): String = if (millis < 1000) {
+    "${millis}ms"
+} else {
+    val tenths = (millis + 50) / 100
+    "${tenths / 10}.${tenths % 10}s"
+}
+
+/**
+ * 平均生成速度（token/秒）：10 以下保留一位小数，其余取整。
+ *
+ * 从首字算起而非从请求发出算：首字前那段是排队/推理延迟，算进去会把速度平均得毫无意义。
+ */
+internal fun formatTokensPerSecond(outputTokens: Int, genMs: Long?): String? {
+    if (outputTokens <= 0 || genMs == null) return null
+    // 生成窗口太短时采样噪声大，宁可不出数也不显示离谱值。
+    if (genMs < 300) return null
+    val tps = outputTokens * 1000.0 / genMs
+    val text = if (tps < 10) {
+        val tenths = (tps * 10).roundToInt()
+        "${tenths / 10}.${tenths % 10}"
+    } else {
+        tps.roundToInt().toString()
+    }
+    return "$text t/s"
 }
 
 // 用户向下拖动（内容往更早的消息方向走）时第一时间回调，不等滚动状态变化。
@@ -1338,6 +1373,7 @@ fun AgentConsoleScreen(
                                         // 外观设置里的自定义聊天文本色（auto 时为 null = 跟随主题）
                                         customTextColor = chatCustomTextColor(uiState.settings),
                                         showTimestamp = uiState.settings.showTimestamp,
+                                        showTokenSpeed = uiState.settings.showTokenSpeed,
                                         modelName = uiState.effectiveModel,
                                         scrollState = scrollState,
                                         onResend = if (msg.role == MessageRole.USER) {{ onResendMessage(msg) }} else null,
@@ -3574,6 +3610,8 @@ private fun ClaudeMessageBubble(
     /** 聊天正文自定义颜色（外观设置里选的颜色）。null = 跟随主题（默认行为）。 */
     customTextColor: Color? = null,
     showTimestamp: Boolean = false,
+    /** 是否在 token 统计后追加「首字耗时 + 平均生成速度」。 */
+    showTokenSpeed: Boolean = true,
     modelName: String = "OpenX",
     scrollState: ChatScrollState = ChatScrollState(),
     /** 该消息是否正在流式接收（正文攒块渲染用；折叠/状态判定不受影响）。 */
@@ -3823,20 +3861,63 @@ private fun ClaudeMessageBubble(
 
         // Token & time display for assistant messages（只回显 API 真实 usage，无则显示 ?）
         if (!isUser && !isSystem && (msg.tokens != null || msg.inputTokens != null || (msg.cachedInputTokens ?: 0) > 0 || msg.timeMs != null)) {
-            Row(modifier = Modifier.padding(start = 8.dp, top = 2.dp)) {
+            // 图标与文字混排，垂直居中才能让 12dp 的小图标与 12sp 文字看起来在同一行上。
+            Row(
+                modifier = Modifier.padding(start = 8.dp, top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val metaColor = labelColor.copy(alpha = 0.6f)
                 if (msg.timeMs != null) {
-                    Text(formatTime(msg.timeMs), color = labelColor.copy(alpha = 0.6f), fontSize = 12.sp)
+                    Icon(
+                        Icons.Outlined.Schedule,
+                        contentDescription = "总耗时",
+                        tint = metaColor,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(formatTime(msg.timeMs), color = metaColor, fontSize = 12.sp)
                 }
                 if (msg.tokens != null || msg.inputTokens != null || (msg.cachedInputTokens ?: 0) > 0) {
-                    if (msg.timeMs != null) Text(" · ", color = labelColor.copy(alpha = 0.6f), fontSize = 12.sp)
+                    if (msg.timeMs != null) Text(" · ", color = metaColor, fontSize = 12.sp)
                     val inVal = msg.inputTokens
                     val outVal = msg.tokens
                     val cacheVal = msg.cachedInputTokens ?: 0
                     val inStr = if (inVal != null) formatTokenCount(inVal.toLong()) else "?"
                     val outStr = if (outVal != null) formatTokenCount(outVal.toLong()) else "?"
                     val totalStr = if (inVal != null || outVal != null) formatTokenCount(((inVal ?: 0) + (outVal ?: 0)).toLong()) else "?"
-                    val cacheStr = if ((inVal ?: 0) > 0 && cacheVal > 0) " 缓存${(cacheVal * 100.0 / inVal!!).toInt().coerceAtMost(100)}%" else ""
-                    Text("Token:${totalStr}${cacheStr}  ↑${inStr}  ↓${outStr}", color = labelColor.copy(alpha = 0.6f), fontSize = 12.sp)
+                    Text("T:${totalStr}", color = metaColor, fontSize = 12.sp)
+                    // 缓存命中率用图标代替文字，统计行本来就窄，省下的宽度让下面两项更宽松。
+                    if ((inVal ?: 0) > 0 && cacheVal > 0) {
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                            Icons.Default.Cached,
+                            contentDescription = "缓存命中率",
+                            tint = metaColor,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            "${(cacheVal * 100.0 / inVal!!).toInt().coerceAtMost(100)}%",
+                            color = metaColor,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Text("  ↑${inStr}  ↓${outStr}", color = metaColor, fontSize = 12.sp)
+                }
+                // 令牌吞吐量：首字耗时 + 平均生成速度。
+                // 只挂在有真实采样值的消息上；历史消息/非流式请求没有 firstTokenMs，整段不渲染。
+                if (showTokenSpeed && msg.firstTokenMs != null) {
+                    Text(" · ", color = metaColor, fontSize = 12.sp)
+                    Icon(
+                        Icons.Default.Bolt,
+                        contentDescription = "首字耗时",
+                        tint = metaColor,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(formatFirstToken(msg.firstTokenMs), color = metaColor, fontSize = 12.sp)
+                    val speed = formatTokensPerSecond(msg.tokens ?: 0, msg.genMs)
+                    if (speed != null) {
+                        Text(" · ", color = metaColor, fontSize = 12.sp)
+                        Text(speed, color = metaColor, fontSize = 12.sp)
+                    }
                 }
             }
         }
@@ -5744,287 +5825,6 @@ private fun DrawerTopTabs(
     }
 }
 
-/** 文件 Tab：浏览容器根目录（rootfs + 绑定合并视图）。完整操作：导航 / 新建文件 / 新建文件夹 / 刷新 / 复制 / 剪切 / 粘贴 / 重命名 / 删除。 */
-@Composable
-private fun FileBrowserTab(
-    browseFileSystem: com.wy.openx.container.BrowseFileSystem?,
-    clipboard: BrowseClipboard? = null,
-    onClipboardChange: (BrowseClipboard?) -> Unit = {}
-) {
-    var path by remember { mutableStateOf("/") }
-    var state by remember { mutableStateOf<com.wy.openx.container.FileBrowseState>(com.wy.openx.container.FileBrowseState.Loading) }
-    var loadVersion by remember { mutableIntStateOf(0) }
-    var creating by remember { mutableStateOf<CreateKind?>(null) }
-    var menuEntry by remember { mutableStateOf<com.wy.openx.container.FileEntry?>(null) }
-    var pendingRename by remember { mutableStateOf<com.wy.openx.container.FileEntry?>(null) }
-    var pendingDelete by remember { mutableStateOf<com.wy.openx.container.FileEntry?>(null) }
-    var pendingOpen by remember { mutableStateOf<com.wy.openx.container.FileEntry?>(null) }
-
-    LaunchedEffect(path, loadVersion) {
-        val fs = browseFileSystem ?: return@LaunchedEffect
-        state = com.wy.openx.container.FileBrowseState.Loading
-        state = withContext(Dispatchers.IO) {
-            try {
-                com.wy.openx.container.FileBrowseState.Success(fs.listFiles(path))
-            } catch (e: Exception) {
-                FileLogger.w("FileBrowser", "listFiles($path) 失败: ${e.message}")
-                com.wy.openx.container.FileBrowseState.Error(e.message)
-            }
-        }
-    }
-
-    val pasteToCurrentDir: () -> Unit = {
-        val fs = browseFileSystem
-        val clip = clipboard
-        if (fs != null && clip != null) {
-            val target = "$path/${clip.sourceName}"
-            runCatching {
-                if (clip.isCut) fs.move(clip.sourcePath, target)
-                else fs.copy(clip.sourcePath, target)
-            }.onSuccess {
-                onClipboardChange(null)
-            }.onFailure { FileLogger.w("FileBrowser", "粘贴失败: ${it.message}") }
-        }
-        loadVersion++
-    }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            FileBreadcrumb(path = path, onNavigate = { target -> path = target }, modifier = Modifier.weight(1f))
-            IconButton(
-                onClick = { creating = CreateKind.FILE },
-                modifier = Modifier.size(32.dp)
-            ) {
-                Icon(Icons.Default.Edit, contentDescription = "新建文件", modifier = Modifier.size(16.dp), tint = TextSecondary)
-            }
-            IconButton(
-                onClick = { creating = CreateKind.FOLDER },
-                modifier = Modifier.size(32.dp)
-            ) {
-                Icon(Icons.Default.CreateNewFolder, contentDescription = "新建文件夹", modifier = Modifier.size(16.dp), tint = TextSecondary)
-            }
-            if (clipboard != null) {
-                IconButton(
-                    onClick = { pasteToCurrentDir() },
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(Icons.Default.ContentPaste, contentDescription = "粘贴到当前目录", modifier = Modifier.size(16.dp), tint = Accent)
-                }
-            }
-            IconButton(
-                onClick = { loadVersion++ },
-                modifier = Modifier.size(32.dp)
-            ) {
-                Icon(Icons.Outlined.Refresh, contentDescription = "刷新", modifier = Modifier.size(16.dp), tint = TextSecondary)
-            }
-        }
-        if (clipboard != null) {
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = Accent.copy(alpha = 0.12f),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 10.dp, top = 6.dp, bottom = 6.dp, end = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "${if (clipboard.isCut) "✂ 剪切" else "📋 复制"}：${clipboard.sourceName}",
-                        color = Accent,
-                        fontSize = 11.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "点击粘贴 ▶",
-                        color = Accent,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { pasteToCurrentDir() }
-                            .padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    IconButton(onClick = { onClipboardChange(null) }, modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Default.Close, contentDescription = "取消", tint = TextSecondary, modifier = Modifier.size(14.dp))
-                    }
-                }
-            }
-        }
-        if (path.trim().trimEnd('/') !in setOf("", "/")) {
-            FileBrowserRow(
-                icon = Icons.Default.ArrowUpward,
-                label = "上一级",
-                emphasized = true,
-                onClick = { parent@ path = path.substringBeforeLast('/', "/").ifBlank { "/" } }
-            )
-        }
-        when (val s = state) {
-            is com.wy.openx.container.FileBrowseState.Loading -> Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
-            ) {
-                CircularProgressIndicator(modifier = Modifier.size(24.dp))
-            }
-            is com.wy.openx.container.FileBrowseState.Error -> Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = s.detail ?: "加载失败",
-                    color = Color(0xFFFF6B6B),
-                    fontSize = 12.sp,
-                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 12.dp)
-                )
-            }
-            is com.wy.openx.container.FileBrowseState.Success -> if (s.entries.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("空目录", color = TextSecondary, fontSize = 13.sp)
-                }
-            } else {
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    items(s.entries, key = { it.name }) { entry ->
-                        FileBrowserRow(
-                            icon = if (entry.isDirectory) Icons.Default.Folder else Icons.Default.Description,
-                            label = entry.name,
-                            emphasized = entry.isDirectory,
-                            subtitle = fileRowSubtitle(entry),
-                            onClick = {
-                                val child = entry.overridePath ?: "$path/${entry.name}"
-                                if (entry.isDirectory) path = child else pendingOpen = entry
-                            },
-                            onLongClick = { menuEntry = entry }
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    creating?.let { kind ->
-        FileNameInputDialog(
-            title = if (kind == CreateKind.FILE) "新建文件" else "新建文件夹",
-            confirmLabel = "创建",
-            initialName = "",
-            onConfirm = { name ->
-                runCatching {
-                    val target = "$path/$name"
-                    if (kind == CreateKind.FILE) browseFileSystem?.writeFile(target, "", false)
-                    else browseFileSystem?.mkdirs(target)
-                }.onFailure { FileLogger.w("FileBrowser", "创建失败: ${it.message}") }
-                creating = null
-                loadVersion++
-            },
-            onDismiss = { creating = null }
-        )
-    }
-
-    menuEntry?.let { entry ->
-        FileEntryActionSheet(
-            name = entry.name,
-            onCopy = {
-                val src = entry.overridePath ?: "$path/${entry.name}"
-                onClipboardChange(BrowseClipboard(sourcePath = src, sourceName = entry.name, isCut = false))
-                menuEntry = null
-            },
-            onCut = {
-                val src = entry.overridePath ?: "$path/${entry.name}"
-                onClipboardChange(BrowseClipboard(sourcePath = src, sourceName = entry.name, isCut = true))
-                menuEntry = null
-            },
-            onPasteHere = if (clipboard != null) {
-                val action: () -> Unit = {
-                    val dstParent = entry.overridePath ?: "$path/${entry.name}"
-                    val target = if (entry.isDirectory) {
-                        "$dstParent/${clipboard!!.sourceName}"
-                    } else {
-                        "$path/${clipboard!!.sourceName}"
-                    }
-                    browseFileSystem?.let { fs ->
-                        runCatching {
-                            val c = clipboard!!
-                            if (c.isCut) fs.move(c.sourcePath, target)
-                            else fs.copy(c.sourcePath, target)
-                        }.onSuccess {
-                            onClipboardChange(null)
-                        }.onFailure { FileLogger.w("FileBrowser", "粘贴失败: ${it.message}") }
-                        menuEntry = null
-                        loadVersion++
-                    }
-                }
-                action
-            } else null,
-            onRename = {
-                menuEntry = null
-                pendingRename = entry
-            },
-            onDelete = {
-                menuEntry = null
-                pendingDelete = entry
-            },
-            onDismiss = { menuEntry = null }
-        )
-    }
-
-    pendingRename?.let { entry ->
-        FileNameInputDialog(
-            title = "重命名",
-            confirmLabel = "重命名",
-            initialName = entry.name,
-            onConfirm = { name ->
-                runCatching {
-                    val src = entry.overridePath ?: "$path/${entry.name}"
-                    val dst = "$path/$name"
-                    browseFileSystem?.rename(src, dst)
-                }.onFailure { FileLogger.w("FileBrowser", "重命名失败: ${it.message}") }
-                pendingRename = null
-                loadVersion++
-            },
-            onDismiss = { pendingRename = null }
-        )
-    }
-
-    pendingDelete?.let { entry ->
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            title = { Text("删除") },
-            text = {
-                Text(if (entry.isDirectory) "删除文件夹「${entry.name}」及其全部内容？" else "删除文件「${entry.name}」？")
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    runCatching {
-                        val target = entry.overridePath ?: "$path/${entry.name}"
-                        browseFileSystem?.deleteRecursively(target)
-                    }.onFailure { FileLogger.w("FileBrowser", "删除失败: ${it.message}") }
-                    pendingDelete = null
-                    loadVersion++
-                }) { Text("删除", color = Color(0xFFFF6B6B)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) { Text("取消", color = TextSecondary) }
-            }
-        )
-    }
-
-    pendingOpen?.let { entry ->
-        val openPath = entry.overridePath ?: "$path/${entry.name}"
-        FileViewerSheet(
-            path = openPath,
-            name = entry.name,
-            browseFileSystem = browseFileSystem,
-            onDismiss = { pendingOpen = null },
-            onSaved = { loadVersion++ }
-        )
-    }
-}
-
 /**
  * 文件查看/编辑弹窗：读取容器内文本文件。
  * - 顶部单一工具条：Markdown 渲染/源码切换、自动换行、编辑/预览、撤销/重做、复制、保存、关闭；
@@ -6734,109 +6534,8 @@ private fun AttachmentThumb(
 
 private enum class CreateKind { FILE, FOLDER }
 
-/** 新建 / 重命名共用的名称输入弹窗：名称非法时禁用确认。 */
-@Composable
-private fun FileNameInputDialog(
-    title: String,
-    confirmLabel: String,
-    initialName: String,
-    onConfirm: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    var name by remember { mutableStateOf(initialName) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                singleLine = true,
-                label = { Text("名称") },
-                modifier = Modifier.fillMaxWidth()
-            )
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(name) },
-                enabled = isValidFileEntryName(name),
-                colors = ButtonDefaults.buttonColors(containerColor = ButtonBg, contentColor = ButtonFg)
-            ) { Text(confirmLabel) }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消", color = TextSecondary) }
-        }
-    )
-}
-
 /** 文件/目录行长按弹出的功能菜单：复制 / 剪切 / 粘贴到此处 / 重命名 / 删除。 */
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun FileEntryActionSheet(
-    name: String,
-    onCopy: () -> Unit = {},
-    onCut: () -> Unit = {},
-    onPasteHere: (() -> Unit)? = null,
-    onRename: () -> Unit,
-    onDelete: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(),
-        containerColor = Panel
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 24.dp)
-        ) {
-            Text(
-                text = name,
-                style = MaterialTheme.typography.titleSmall,
-                color = TextSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .padding(horizontal = 16.dp)
-                    .padding(bottom = 12.dp)
-            )
-            if (onPasteHere != null) {
-                SheetActionRow(
-                    icon = Icons.Default.ContentPaste,
-                    label = "粘贴到此处",
-                    tint = Accent,
-                    onClick = onPasteHere
-                )
-            }
-            SheetActionRow(
-                icon = Icons.Default.ContentCopy,
-                label = "复制",
-                tint = TextPrimary,
-                onClick = onCopy
-            )
-            SheetActionRow(
-                icon = Icons.Default.ContentCut,
-                label = "剪切",
-                tint = TextPrimary,
-                onClick = onCut
-            )
-            SheetActionRow(
-                icon = Icons.Default.Edit,
-                label = "重命名",
-                tint = TextPrimary,
-                onClick = onRename
-            )
-            SheetActionRow(
-                icon = Icons.Default.Delete,
-                label = "删除",
-                tint = Color(0xFFFF6B6B),
-                onClick = onDelete
-            )
-        }
-    }
-}
-
 /** 队列消息卡片（老版本样式）：输入框上方内联列表，支持一键立即发送/逐条立即发送/删除与一键清空。 */
 @Composable
 private fun QueuedRequestPanel(
@@ -6973,97 +6672,8 @@ private fun SheetActionRow(
     }
 }
 
-/** 面包屑：每一段可点回该层，横向可滚以容纳深路径（容器绝对路径 `/etc/apk`、`/root/workspace/…`）。 */
-@Composable
-private fun FileBreadcrumb(
-    path: String,
-    onNavigate: (String) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val segments = remember(path) { buildBreadcrumbSegments(path) }
-    LazyRow(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        itemsIndexed(segments) { index, segment ->
-            val (label, target) = segment
-            val isCurrent = index == segments.lastIndex
-            if (index > 0) {
-                Text(
-                    text = "/",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextSecondary,
-                    modifier = Modifier.padding(horizontal = 2.dp)
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .then(if (isCurrent) Modifier else Modifier.clickable { onNavigate(target) })
-                    .padding(horizontal = 4.dp, vertical = 2.dp)
-            ) {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (isCurrent) TextPrimary else Accent,
-                    maxLines = 1
-                )
-            }
-        }
-    }
-}
-
 /** 文件浏览的单行：目录 / 文件 / 上一级均复用。左侧图标，右侧（名称 + 修改时间·大小）。 */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-@Composable
-private fun FileBrowserRow(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    emphasized: Boolean,
-    onClick: () -> Unit,
-    onLongClick: (() -> Unit)? = null,
-    subtitle: String? = null
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            modifier = Modifier.size(22.dp),
-            tint = if (emphasized) Accent else TextSecondary
-        )
-        Spacer(modifier = Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = label,
-                color = TextPrimary,
-                fontSize = 14.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            if (subtitle != null) {
-                Spacer(modifier = Modifier.height(1.dp))
-                Text(
-                    text = subtitle,
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
-}
-
 /** 文件行副标题：目录只显修改时间，文件显「修改时间 · 大小」。 */
 private fun fileRowSubtitle(entry: com.wy.openx.container.FileEntry): String? {
     val time = if (entry.lastModified > 0) formatModifiedTime(entry.lastModified) else null
@@ -7085,21 +6695,6 @@ private fun formatBytes(bytes: Long): String {
     val mb = kb / 1024.0
     if (mb < 1024) return String.format(java.util.Locale.US, "%.1f MB", mb)
     return String.format(java.util.Locale.US, "%.1f GB", mb / 1024.0)
-}
-
-/** 容器绝对路径拆成可点击的面包屑段 [(显示名, 目标路径)]；根段为 `/`。 */
-private fun buildBreadcrumbSegments(path: String): List<Pair<String, String>> {
-    val cleaned = path.trim().trimEnd('/')
-    if (cleaned.isEmpty() || cleaned == "/") return listOf("/" to "/")
-    if (!cleaned.startsWith("/")) return listOf(cleaned to cleaned)
-    return buildList {
-        add("/" to "/")
-        var accumulated = ""
-        for (name in cleaned.removePrefix("/").split('/')) {
-            accumulated += "/$name"
-            add(name to accumulated)
-        }
-    }
 }
 
 /** 名称合法性：非空、不含斜杠/反斜杠、不是 . 或 ..。 */
@@ -7153,118 +6748,6 @@ private fun DrawerShortcutBar(items: List<DrawerShortcut>) {
                     tint = TextSecondary,
                     modifier = Modifier.size(17.dp)
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun BottomSheetContent(
-    stats: List<com.wy.openx.data.model.StatModel>,
-    logs: List<com.wy.openx.data.log.LogEntry>,
-    memoryItems: List<com.wy.openx.data.store.MemoryItem> = emptyList(),
-    onExecuteCommand: (String) -> Unit,
-    onDismiss: () -> Unit,
-    onOpenMemoryManage: () -> Unit = {}
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp)
-            .padding(bottom = 32.dp)
-            .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .width(40.dp)
-                .height(4.dp)
-                .clip(RoundedCornerShape(2.dp))
-                .background(Color(0xFF3A4560))
-                .align(Alignment.CenterHorizontally)
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-
-        InfoPanel("运行状态", "在线") {
-            if (stats.isEmpty()) {
-                Text("暂无数据", color = TextSecondary, fontSize = 13.sp)
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    stats.forEach { stat ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(stat.label, color = TextSecondary, fontSize = 13.sp)
-                            Text(stat.value, fontWeight = FontWeight.SemiBold, color = TextPrimary, fontSize = 13.sp)
-                        }
-                    }
-                }
-            }
-        }
-
-        InfoPanel("执行日志", "实时") {
-            if (logs.isEmpty()) {
-                Text("暂无日志", color = TextSecondary, fontSize = 13.sp)
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    logs.takeLast(20).forEach { log ->
-                        Text("[${log.tag}] ${log.message}", color = TextSecondary, fontSize = 11.sp, lineHeight = 16.sp)
-                    }
-                }
-            }
-        }
-
-        val memoryExpanded = remember { mutableStateOf(false) }
-        Card(
-            colors = CardDefaults.cardColors(containerColor = PanelAlt),
-            onClick = { memoryExpanded.value = !memoryExpanded.value }
-        ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("记忆", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(if (memoryExpanded.value) "▼" else "▶", color = TextSecondary, fontSize = 10.sp)
-                    }
-                    Text("${memoryItems.size}条", color = TextSecondary)
-                }
-                AnimatedVisibility(visible = memoryExpanded.value) {
-                    Column {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        MemoryPanel(memoryItems, maxItems = 4)
-                        if (memoryItems.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Surface(
-                                onClick = onOpenMemoryManage,
-                                shape = RoundedCornerShape(8.dp),
-                                color = Accent.copy(alpha = 0.1f),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("管理记忆", modifier = Modifier.padding(12.dp), color = Accent, fontSize = 12.sp)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        InfoPanel("快捷命令", "") {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                BUILTIN_SLASH_COMMANDS.filter { it.quick }.forEach { spec ->
-                    Surface(
-                        onClick = { onExecuteCommand(spec.name); onDismiss() },
-                        shape = RoundedCornerShape(8.dp),
-                        color = PanelAlt,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(spec.name, color = Accent, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(spec.description, color = TextSecondary, fontSize = 12.sp)
-                        }
-                    }
-                }
             }
         }
     }
@@ -8201,12 +7684,6 @@ private fun toolActionLabel(name: String?): String = when (name) {
     // 快照式任务工具（一次提交完整清单，取代旧的 add/update/remove 三工具）
     "todo" -> "更新任务"
     else -> name ?: ""
-}
-
-private fun shortFileName(path: String): String {
-    val clean = path.removePrefix("file://").removePrefix("content://")
-    val name = clean.substringAfterLast('/').substringAfterLast('\\')
-    return name.ifEmpty { clean.takeLast(30) }
 }
 
 /**

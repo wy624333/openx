@@ -97,12 +97,26 @@ data class BrowserFavorite(
 /** 收藏比较/存储用的 url 归一：去空白与尾部 `/`。 */
 internal fun normalizeFavoriteUrl(url: String): String = url.trim().removeSuffix("/")
 
+/**
+ * 一条浏览历史。
+ *
+ * 与 [BrowserFavorite] 同样存归一后的 url（去尾部 `/`），但**不共用存储**：
+ * 历史是自动累积的浏览轨迹，收藏是用户主动挑的，清理语义完全不同。
+ */
+data class BrowserHistoryEntry(
+    val url: String,
+    val title: String = "",
+    val visitedAt: Long = 0L
+)
+
 data class BrowserState(
     val tabs: List<BrowserTabState> = emptyList(),
     val activeTabId: String = "",
     val attached: Boolean = false,
     /** 收藏夹，最近收藏在前。 */
-    val favorites: List<BrowserFavorite> = emptyList()
+    val favorites: List<BrowserFavorite> = emptyList(),
+    /** 浏览历史，最近访问在前，上限 [MAX_HISTORY]。 */
+    val history: List<BrowserHistoryEntry> = emptyList()
 ) {
     val activeTab: BrowserTabState? get() = tabs.firstOrNull { it.id == activeTabId } ?: tabs.firstOrNull()
     val url: String get() = activeTab?.url.orEmpty()
@@ -195,6 +209,11 @@ class BrowserManager private constructor(
         /** 收藏夹存储：独立 SharedPreferences 文件 + 一个 JSON 字符串键。 */
         private const val PREF_FAVORITES = "openx_browser_favorites"
         private const val KEY_FAVORITES = "favorites_json"
+        private const val PREF_HISTORY = "openx_browser_history"
+        private const val KEY_HISTORY = "history_json"
+
+        /** 历史条数上限：只留最近 N 条，避免 prefs 无限膨胀。 */
+        private const val MAX_HISTORY = 200
 
         /** Eruda 资产路径（assets/scripts/eruda.min.js）。 */
         private const val ERUDA_ASSET = "scripts/eruda.min.js"
@@ -419,6 +438,92 @@ class BrowserManager private constructor(
         saveFavorites(next)
     }
 
+    /** 从历史里删单条（抽屉里的删除按钮）。 */
+    fun removeHistory(url: String) {
+        val key = normalizeFavoriteUrl(url)
+        val next = _state.value.history.filterNot { it.url == key }
+        _state.update { it.copy(history = next) }
+        saveHistory(next)
+    }
+
+    /**
+     * 浏览历史持久化。
+     *
+     * 与收藏分开一个 prefs 文件：两者生命周期不同（清历史不该连带清收藏，反之亦然）。
+     */
+    private val historyPrefs =
+        appContext.getSharedPreferences(PREF_HISTORY, Context.MODE_PRIVATE)
+
+    private fun loadHistory(): List<BrowserHistoryEntry> = runCatching {
+        val raw = historyPrefs.getString(KEY_HISTORY, null) ?: return emptyList()
+        val type = object : com.google.gson.reflect.TypeToken<List<BrowserHistoryEntry>>() {}.type
+        com.google.gson.Gson().fromJson<List<BrowserHistoryEntry>>(raw, type) ?: emptyList()
+    }.getOrDefault(emptyList())
+
+    private fun saveHistory(list: List<BrowserHistoryEntry>) {
+        runCatching {
+            historyPrefs.edit()
+                .putString(KEY_HISTORY, com.google.gson.Gson().toJson(list))
+                .apply()
+        }
+    }
+
+    /** 当前浏览历史（最近访问在前）。 */
+    fun history(): List<BrowserHistoryEntry> = _state.value.history
+
+    /**
+     * 记一条浏览历史。
+     *
+     * url 去重（重复访问提到最前并刷新标题），超 [MAX_HISTORY] 截尾。
+     * 空 url 与 about:blank 这类内部页不记——它们不包含任何用户意图。
+     */
+    private fun recordHistory(url: String, title: String) {
+        val key = normalizeFavoriteUrl(url)
+        if (key.isBlank() || key.startsWith("about:") || key.startsWith("data:")) return
+        val next = ArrayList<BrowserHistoryEntry>(_state.value.history.size + 1)
+        next.add(BrowserHistoryEntry(key, title.trim(), System.currentTimeMillis()))
+        for (entry in _state.value.history) {
+            if (entry.url != key && next.size < MAX_HISTORY) next.add(entry)
+        }
+        _state.update { it.copy(history = next) }
+        saveHistory(next)
+    }
+
+    /** 清空浏览历史。 */
+    fun clearHistory() {
+        _state.update { it.copy(history = emptyList()) }
+        saveHistory(emptyList())
+        FileLogger.i(TAG, "浏览历史已清空")
+    }
+
+    /**
+     * 清除网页缓存。
+     *
+     * 只清缓存（HTTP 磁盘/内存缓存），**不动 Cookie 与登录态**：
+     * 用户点「清除缓存」通常是为了让页面重新拉资源，不是要把所有网站登出。
+     *
+     * WebView 的缓存是进程级共享的，所以清任意一个实例就覆盖全局；
+     * 但一个实例都没时（理论上不可达，因为打开页面必建标签）仍需临时建一个才能清。
+     *
+     * @return 是否执行成功（WebView 不提供实际释放字节数）
+     */
+    suspend fun clearCache(): Boolean = withContext(Dispatchers.Main) {
+        val ok = runCatching {
+            if (tabs.isEmpty()) {
+                val tmp = WebView(appContext)
+                try {
+                    tmp.clearCache(true)
+                } finally {
+                    tmp.destroy()
+                }
+            } else {
+                tabs.forEach { it.webView.clearCache(true) }
+            }
+            FileLogger.i(TAG, "网页缓存已清除")
+        }.isSuccess
+        ok
+    }
+
     /** Eruda 脚本缓存（500KB，首次注入时读一次 assets）。 */
     private var erudaJs: String? = null
 
@@ -540,7 +645,9 @@ class BrowserManager private constructor(
     private var containerView: FrameLayout? = null
     private var hiddenHost: ViewGroup? = null
 
-    private val _state = MutableStateFlow(BrowserState(favorites = loadFavorites()))
+    private val _state = MutableStateFlow(
+        BrowserState(favorites = loadFavorites(), history = loadHistory())
+    )
     val state: StateFlow<BrowserState> = _state.asStateFlow()
 
     /**
@@ -705,6 +812,7 @@ class BrowserManager private constructor(
                     view.evaluateJavascript("(function(){return document.title})()") { result ->
                         val title = result?.trim()?.trim('"') ?: ""
                         tab.title = title
+                        recordHistory(url.orEmpty(), title)
                         finish()
                     }
                 }

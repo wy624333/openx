@@ -75,6 +75,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -178,6 +184,23 @@ internal fun FileTreeBrowserTab(
     var pendingImageView by remember { mutableStateOf<FileTreeNode?>(null) }
     var pendingOverwrite by remember { mutableStateOf<PasteJob?>(null) }
     var briefMessage by remember { mutableStateOf<String?>(null) }
+    // 文件树显示偏好：默认显示隐藏项、按名称排序，与历史行为一致。
+    var showHidden by remember { mutableStateOf(true) }
+    var sortMode by remember { mutableStateOf(FileTreeSortMode.NAME) }
+    var searchActive by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var rootMenuExpanded by remember { mutableStateOf(false) }
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedPaths by remember { mutableStateOf(setOf<String>()) }
+    var batchMenuExpanded by remember { mutableStateOf(false) }
+    var pendingBatchDelete by remember { mutableStateOf<List<FileTreeNode>?>(null) }
+    var pendingBatchCompress by remember { mutableStateOf<List<FileTreeNode>?>(null) }
+    var importTargetDir by remember { mutableStateOf(ROOT_PATH) }
+    // 批量剪贴板与单条 [clipboard] 并行存在，但两者互斥：任一被填充时清空另一个，
+    // 否则用户分不清接下来粘的是 1 项还是 N 项。
+    var batchClip by remember { mutableStateOf<List<String>>(emptyList()) }
+    var batchIsCut by remember { mutableStateOf(false) }
+    var pendingBatchConflict by remember { mutableStateOf<BatchPastePlan?>(null) }
     val scope = rememberCoroutineScope()
     val hScroll = rememberScrollState()
     // 滚动位置提升到组件顶层，refresh（复制/粘贴/新建等）进入 Loading 分支时不销毁；
@@ -188,6 +211,8 @@ internal fun FileTreeBrowserTab(
         try {
             val st = fileTreeStore.loadFileTreeState()
             if (st.expandedPaths.isNotEmpty()) expandedPaths = st.expandedPaths
+            showHidden = st.showHidden
+            sortMode = FileTreeSortMode.fromName(st.sortMode)
             loadedFileTree = true
             if (st.firstVisibleItemIndex > 0 || st.firstVisibleItemScrollOffset > 0) {
                 pendingRestoreScroll = st.firstVisibleItemIndex to st.firstVisibleItemScrollOffset
@@ -205,7 +230,9 @@ internal fun FileTreeBrowserTab(
                         FileTreeUiState(
                             expandedPaths = expandedPaths,
                             firstVisibleItemIndex = listState.firstVisibleItemIndex,
-                            firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset
+                            firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset,
+                            showHidden = showHidden,
+                            sortMode = sortMode.name
                         )
                     )
                 } catch (_: Exception) {
@@ -228,7 +255,9 @@ internal fun FileTreeBrowserTab(
                             FileTreeUiState(
                                 expandedPaths = expandedPaths,
                                 firstVisibleItemIndex = index,
-                                firstVisibleItemScrollOffset = offset
+                                firstVisibleItemScrollOffset = offset,
+                                showHidden = showHidden,
+                                sortMode = sortMode.name
                             )
                         )
                     } catch (_: Exception) {
@@ -361,7 +390,34 @@ internal fun FileTreeBrowserTab(
         needLoad.forEach { loadDir(it) }
     }
 
-    val nodes = remember(expandedPaths, dirCache) {
+    /**
+     * 搜索命中的路径集合（含其全部祖先目录）。
+     *
+     * 树是懒加载的：只有展开过的目录才在 [dirCache] 里，所以搜索范围就是「已加载过的目录」。
+     * 命中项的所有祖先都收进来，walk 时据此强制展开，深层文件才不会被折叠的父目录挡住。
+     */
+    val searchHits = remember(searchQuery, dirCache) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) return@remember emptySet<String>()
+        val hits = mutableSetOf<String>()
+        for ((dir, state) in dirCache) {
+            val st = state as? FileBrowseState.Success ?: continue
+            for (entry in st.entries) {
+                if (!entry.name.contains(q, ignoreCase = true)) continue
+                hits.add(entry.overridePath ?: if (dir == ROOT_PATH) "/${entry.name}" else "$dir/${entry.name}")
+            }
+        }
+        val withAncestors = hits.toMutableSet()
+        for (hit in hits) {
+            var cur = parentOf(hit)
+            // parentOf(ROOT_PATH) 仍返回 ROOT_PATH，必须靠 cur != ROOT_PATH 收口，否则死循环。
+            while (cur != ROOT_PATH && withAncestors.add(cur)) cur = parentOf(cur)
+        }
+        withAncestors
+    }
+
+    val nodes = remember(expandedPaths, dirCache, showHidden, sortMode, searchQuery, searchHits) {
+        val searching = searchQuery.isNotBlank()
         val out = ArrayList<FileTreeNode>()
         out.add(
             FileTreeNode(
@@ -369,16 +425,24 @@ internal fun FileTreeBrowserTab(
                 path = ROOT_PATH,
                 depth = 0,
                 isRoot = true,
-                isExpanded = ROOT_PATH in expandedPaths,
+                isExpanded = ROOT_PATH in expandedPaths || searching,
                 hasError = dirCache[ROOT_PATH] is FileBrowseState.Error
             )
         )
         fun walk(dir: String, depth: Int) {
             val st = dirCache[dir] as? FileBrowseState.Success ?: return
-            for (entry in st.entries) {
+            // overridePath 非空的是固定快捷入口（如 /.openx），不跟随隐藏文件开关隐藏。
+            val entries = st.entries
+                .filter { showHidden || it.overridePath != null || !it.name.startsWith(".") }
+                .sortedWith(fileTreeComparator(sortMode))
+            for (entry in entries) {
                 val childPath = entry.overridePath
                     ?: if (dir == ROOT_PATH) "/${entry.name}" else "$dir/${entry.name}"
-                val expanded = entry.isDirectory && childPath in expandedPaths
+                // 搜索态只保留命中项及其祖先，其余整枝跳过。
+                if (searching && childPath !in searchHits) continue
+                val expandedBySearch = searching && entry.isDirectory &&
+                    searchHits.any { it.startsWith("$childPath/") }
+                val expanded = entry.isDirectory && (childPath in expandedPaths || expandedBySearch)
                 out.add(
                     FileTreeNode(
                         entry = entry,
@@ -392,8 +456,97 @@ internal fun FileTreeBrowserTab(
                 if (expanded) walk(childPath, depth + 1)
             }
         }
-        if (ROOT_PATH in expandedPaths) walk(ROOT_PATH, 1)
+        // 搜索态即使根被折叠也要走一遍，否则搜不到任何东西。
+        if (ROOT_PATH in expandedPaths || searching) walk(ROOT_PATH, 1)
         out
+    }
+
+    // 多选只作用于当前可见的行（根节点不参与），搜索/折叠导致隐形的条目自然不会入选，
+    // 这就是「所见即所选」。
+    val selectableNodes = remember(nodes) { nodes.filter { !it.isRoot } }
+    val selectedNodes = remember(nodes, selectedPaths) { nodes.filter { !it.isRoot && it.path in selectedPaths } }
+    val allSelected = selectableNodes.isNotEmpty() && selectedNodes.size == selectableNodes.size
+
+    /** 切换单个条目的勾选态；根节点不参与多选。 */
+    fun toggleSelect(path: String) {
+        if (path == ROOT_PATH) return
+        selectedPaths = if (path in selectedPaths) selectedPaths - path else selectedPaths + path
+    }
+
+    /**
+     * 执行批量粘贴。
+     *
+     * [overwrite] 为 true 时先删目标再搬：`copy`/`move` 遇到已存在的目标一律抛
+     * `IOException("目标已存在")`，不先删就根本覆盖不了。
+     */
+    fun executeBatchPaste(fs: BrowseFileSystem, plan: BatchPastePlan, overwrite: Boolean) {
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                var ok = 0
+                val skipped = ArrayList<String>(plan.skipped)
+                for (item in plan.items) {
+                    runCatching {
+                        if (fs.exists(item.target)) {
+                            if (!overwrite) {
+                                skipped.add("${item.name} 已存在")
+                                return@runCatching false
+                            }
+                            fs.deleteRecursively(item.target)
+                        }
+                        if (plan.isCut) fs.move(item.source, item.target)
+                        else fs.copy(item.source, item.target)
+                        true
+                    }.fold(
+                        onSuccess = { done -> if (done) ok++ },
+                        onFailure = { skipped.add("${item.name} ${it.message ?: "失败"}") }
+                    )
+                }
+                ok to skipped
+            }
+            val (ok, skipped) = outcome
+            if (ok > 0) {
+                batchClip = emptyList()
+                batchIsCut = false
+                expandAfterPaste(plan.dstParent)
+                // 剪切时源目录也变了，必须一并刷（同单条粘贴的坑）。
+                val dirs = if (plan.isCut) plan.items.map { parentOf(it.source) } + plan.dstParent
+                else listOf(plan.dstParent)
+                dirs.toSet().forEach { reloadDir(it) }
+            }
+            val verb = if (plan.isCut) "移动" else "复制"
+            briefMessage = when {
+                skipped.isEmpty() -> "✓ 已$verb $ok 项"
+                ok == 0 -> "${verb}失败：${skipped.first()}"
+                else -> "已$verb $ok 项，${skipped.size} 项未处理：${skipped.first()}"
+            }
+        }
+    }
+
+    /**
+     * 把批量剪贴板的内容粘到 [dstParent]。
+     *
+     * 分两段：先算出执行计划（剔掉被祖先覆盖的项、排除自嵌套等非法项、标出同名冲突），
+     * 有冲突就弹窗让用户选覆盖还是跳过，无冲突直接执行。
+     */
+    fun pasteBatch(dstParent: String) {
+        val fs = browseFileSystem ?: return
+        val sources = collapseNestedPaths(batchClip)
+        val isCut = batchIsCut
+        scope.launch {
+            // exists 是 IO（远程工作区还可能走 SFTP），不能放在主线程扫。
+            val plan = withContext(Dispatchers.IO) {
+                buildBatchPastePlan(sources, dstParent, isCut) { fs.exists(it) }
+            }
+            when {
+                plan.items.isEmpty() -> {
+                    batchClip = emptyList()
+                    batchIsCut = false
+                    briefMessage = "粘贴失败：${plan.skipped.firstOrNull() ?: "没有可粘贴的项"}"
+                }
+                plan.conflicts.isEmpty() -> executeBatchPaste(fs, plan, overwrite = false)
+                else -> pendingBatchConflict = plan
+            }
+        }
     }
 
     fun toggleExpand(path: String) {
@@ -404,7 +557,9 @@ internal fun FileTreeBrowserTab(
                     FileTreeUiState(
                         expandedPaths = expandedPaths,
                         firstVisibleItemIndex = listState.firstVisibleItemIndex,
-                        firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset
+                        firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset,
+                        showHidden = showHidden,
+                        sortMode = sortMode.name
                     )
                 )
             } catch (_: Exception) {
@@ -412,8 +567,107 @@ internal fun FileTreeBrowserTab(
         }
     }
 
+    // 导入目标固定为工作区根：顶栏菜单没有「当前目录」上下文，
+    // 选一个固定且最常用的位置比让用户每次先挑目录更省事。
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        val fs = browseFileSystem
+        val ctx = fileTreeContext
+        if (!uris.isNullOrEmpty() && fs != null) {
+            scope.launch {
+                val outcome = withContext(Dispatchers.IO) {
+                    runCatching { fs.mkdirs(IMPORT_TARGET_DIR) }
+                    var ok = 0
+                    val failed = ArrayList<String>()
+                    for (uri in uris) {
+                        runCatching {
+                            val name = displayNameOf(ctx, uri) ?: throw IOException("无法获取文件名")
+                            val dst = "$IMPORT_TARGET_DIR/$name"
+                            if (fs.exists(dst)) throw IOException("$name 已存在")
+                            ctx.contentResolver.openInputStream(uri)?.use { input ->
+                                fs.hostFile(dst).outputStream().use { input.copyTo(it) }
+                            } ?: throw IOException("无法读取 $name")
+                            ok++
+                        }.onFailure { failed.add(it.message ?: "导入失败") }
+                    }
+                    ok to failed
+                }
+                if (IMPORT_TARGET_DIR !in expandedPaths) expandedPaths = expandedPaths + IMPORT_TARGET_DIR
+                reloadDir(IMPORT_TARGET_DIR)
+                briefMessage = if (outcome.second.isEmpty()) {
+                    "✓ 已导入 ${outcome.first} 个文件到 $IMPORT_TARGET_DIR"
+                } else {
+                    "导入 ${outcome.first} 个，失败 ${outcome.second.size} 个：${outcome.second.first()}"
+                }
+            }
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
+        // 多选/搜索是这页的临时态，返回键先退它们，而不是直接关掉整个侧边栏。
+        // 多选优先：搜索框开着时也可能同时处于多选。
+        BackHandler(enabled = selectionMode) {
+            selectionMode = false
+            selectedPaths = emptySet()
+        }
+        BackHandler(enabled = !selectionMode && searchActive) {
+            searchActive = false
+            searchQuery = ""
+        }
         Column(modifier = Modifier.fillMaxSize()) {
+            FileTreeTopBar(
+                selectionMode = selectionMode,
+                selectedCount = selectedNodes.size,
+                allSelected = allSelected,
+                showHidden = showHidden,
+                sortMode = sortMode,
+                onEnterSelection = {
+                    selectionMode = true
+                    selectedPaths = emptySet()
+                },
+                onExitSelection = {
+                    selectionMode = false
+                    selectedPaths = emptySet()
+                },
+                onToggleSelectAll = {
+                    selectedPaths = if (allSelected) emptySet() else selectableNodes.map { it.path }.toSet()
+                },
+                onRefresh = { reloadAll() },
+                onSearch = { searchActive = true },
+                onImport = { importLauncher.launch(arrayOf("*/*")) },
+                onToggleHidden = { showHidden = !showHidden },
+                onSortChange = { sortMode = it },
+                onBatchCopy = {
+                    // 根节点不参与：它代表整个工作区，复制它没意义且容易误操作。
+                    batchClip = collapseNestedPaths(selectedNodes.map { it.path })
+                    batchIsCut = false
+                    onClipboardChange(null)
+                    selectedPaths = emptySet()
+                    selectionMode = false
+                    briefMessage = "已复制 ${batchClip.size} 项，长按目标目录粘贴"
+                },
+                onBatchCut = {
+                    batchClip = collapseNestedPaths(selectedNodes.map { it.path })
+                    batchIsCut = true
+                    onClipboardChange(null)
+                    selectedPaths = emptySet()
+                    selectionMode = false
+                    briefMessage = "已剪切 ${batchClip.size} 项，长按目标目录粘贴"
+                },
+                onBatchDelete = { pendingBatchDelete = selectedNodes },
+                onBatchCompress = { pendingBatchCompress = selectedNodes }
+            )
+            if (searchActive) {
+                FileTreeSearchField(
+                    query = searchQuery,
+                    onQueryChange = { searchQuery = it },
+                    onClose = {
+                        searchActive = false
+                        searchQuery = ""
+                    }
+                )
+            }
             clipboard?.let { clip ->
                 ClipboardBar(
                     clipboard = clip,
@@ -422,13 +676,16 @@ internal fun FileTreeBrowserTab(
                     modifier = Modifier.fillMaxWidth()
                 )
             }
-            if (clipboard == null) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    RefreshButton(onClick = { reloadAll() })
-                }
+            if (batchClip.isNotEmpty()) {
+                BatchClipboardBar(
+                    count = batchClip.size,
+                    isCut = batchIsCut,
+                    onClear = {
+                        batchClip = emptyList()
+                        batchIsCut = false
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
             if (remoteConnection != null) {
                 val remote = remoteConnection
@@ -522,8 +779,14 @@ internal fun FileTreeBrowserTab(
                                     FileTreeRow(
                                         node = node,
                                         rowWidth = rowWidth,
+                                        selectionMode = selectionMode,
+                                        selected = node.path in selectedPaths,
                                         onClick = {
                                             when {
+                                                // 多选态下点目录仍是展开/折叠（要看子目录才能继续勾），
+                                                // 勾选目录走左侧复选框；文件则直接勾选。
+                                                selectionMode && node.entry.isDirectory -> toggleExpand(node.path)
+                                                selectionMode -> toggleSelect(node.path)
                                                 node.entry.isDirectory -> toggleExpand(node.path)
                                                 isArchiveFileName(node.entry.name) -> archiveBrowse = node
                                                 isViewableImageName(node.entry.name) -> pendingImageView = node
@@ -544,7 +807,11 @@ internal fun FileTreeBrowserTab(
                                                 else -> pendingOpen = node
                                             }
                                         },
-                                        onLongClick = { menuNode = node }
+                                        onLongClick = {
+                                            // 多选态下长按即勾选：目录点行是展开，长按才是勾它。
+                                            if (selectionMode) toggleSelect(node.path) else menuNode = node
+                                        },
+                                        onToggleSelect = { toggleSelect(node.path) }
                                     )
                                 }
                             }
@@ -629,11 +896,21 @@ internal fun FileTreeBrowserTab(
             },
             onCopy = {
                 menuNode = null
+                // 与批量剪贴板互斥，否则用户分不清接下来粘的是 1 项还是 N 项。
+                batchClip = emptyList()
+                batchIsCut = false
                 onClipboardChange(BrowseClipboard(sourcePath = node.path, sourceName = node.entry.name, isCut = false))
             },
             onCut = {
                 menuNode = null
+                batchClip = emptyList()
+                batchIsCut = false
                 onClipboardChange(BrowseClipboard(sourcePath = node.path, sourceName = node.entry.name, isCut = true))
+            },
+            batchCount = batchClip.size,
+            onPasteBatchHere = {
+                menuNode = null
+                pasteBatch(node.path)
             },
             onPasteHere = {
                 menuNode = null
@@ -672,16 +949,38 @@ internal fun FileTreeBrowserTab(
             onConfirm = {
                 val fs = browseFileSystem
                 if (fs != null) {
-                    runCatching {
-                        if (job.clip.isCut) fs.move(job.clip.sourcePath, job.target)
-                        else fs.copy(job.clip.sourcePath, job.target)
-                    }.onFailure { briefMessage = it.message ?: "粘贴失败" }
-                    onClipboardChange(null)
-                    reloadAfterPaste(job.clip, parentOf(job.target))
+                    scope.launch {
+                        val err = withContext(Dispatchers.IO) {
+                            runCatching {
+                                // copy/move 遇已存在目标会抛异常，覆盖必须先删旧文件。
+                                if (fs.exists(job.target)) fs.deleteRecursively(job.target)
+                                if (job.clip.isCut) fs.move(job.clip.sourcePath, job.target)
+                                else fs.copy(job.clip.sourcePath, job.target)
+                            }.exceptionOrNull()?.message
+                        }
+                        if (err != null) briefMessage = "粘贴失败：$err"
+                        onClipboardChange(null)
+                        reloadAfterPaste(job.clip, parentOf(job.target))
+                    }
                 }
                 pendingOverwrite = null
             },
             onDismiss = { pendingOverwrite = null }
+        )
+    }
+
+    pendingBatchConflict?.let { plan ->
+        BatchConflictDialog(
+            plan = plan,
+            onOverwrite = {
+                pendingBatchConflict = null
+                browseFileSystem?.let { executeBatchPaste(it, plan, overwrite = true) }
+            },
+            onSkip = {
+                pendingBatchConflict = null
+                browseFileSystem?.let { executeBatchPaste(it, plan, overwrite = false) }
+            },
+            onCancel = { pendingBatchConflict = null }
         )
     }
 
@@ -809,6 +1108,42 @@ internal fun FileTreeBrowserTab(
                     file.length() to decodeImageFile(file, IMAGE_MAX_DIM)
                 }
             }
+        )
+    }
+
+    pendingBatchDelete?.let { targets ->
+        BatchDeleteDialog(
+            count = targets.size,
+            onConfirm = {
+                val fs = browseFileSystem
+                if (fs != null) {
+                    // 先剔掉已被祖先覆盖的项：父目录整个删掉后，再删子项只会报“不存在”。
+                    val roots = collapseNestedPaths(targets.map { it.path })
+                    var failed = 0
+                    for (path in roots) {
+                        runCatching { fs.deleteRecursively(path) }.onFailure { failed++ }
+                    }
+                    roots.map { parentOf(it) }.toSet().forEach { reloadDir(it) }
+                    briefMessage = if (failed == 0) "✓ 已删除 ${roots.size} 项" else "删除 ${roots.size - failed} 项，失败 $failed 项"
+                }
+                selectedPaths = emptySet()
+                pendingBatchDelete = null
+            },
+            onDismiss = { pendingBatchDelete = null }
+        )
+    }
+
+    pendingBatchCompress?.let { targets ->
+        BatchCompressDialog(
+            targets = targets,
+            browseFileSystem = browseFileSystem,
+            onDone = { msg ->
+                targets.map { parentOf(it.path) }.toSet().forEach { reloadDir(it) }
+                briefMessage = msg
+                selectedPaths = emptySet()
+                pendingBatchCompress = null
+            },
+            onDismiss = { pendingBatchCompress = null }
         )
     }
 
@@ -1022,19 +1357,6 @@ private fun ClipboardBar(
     }
 }
 
-/** 面板顶部的刷新按钮（无剪切板条时单独显示，避免与剪切板叉号重叠）。 */
-@Composable
-private fun RefreshButton(onClick: () -> Unit) {
-    IconButton(onClick = onClick, modifier = Modifier.size(32.dp)) {
-        Icon(
-            imageVector = Icons.Outlined.Refresh,
-            contentDescription = "刷新",
-            modifier = Modifier.size(16.dp),
-            tint = TextSecondary
-        )
-    }
-}
-
 /** 覆盖确认前的待粘贴任务。 */
 private data class PasteJob(val clip: BrowseClipboard, val target: String)
 
@@ -1082,6 +1404,9 @@ private fun FileTreeActionSheet(
     onCopy: () -> Unit,
     onCut: () -> Unit,
     onPasteHere: () -> Unit,
+    /** 批量剪贴板项数；>0 时菜单顶部多一项「粘贴 N 项到此处」。 */
+    batchCount: Int = 0,
+    onPasteBatchHere: () -> Unit = {},
     /** 「加入输入栏」；为 null 时不显示这一项。 */
     onAddToInput: (() -> Unit)? = null,
     onDismiss: () -> Unit
@@ -1107,6 +1432,14 @@ private fun FileTreeActionSheet(
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 8.dp)
             )
+            if (batchCount > 0 && node.entry.isDirectory) {
+                SheetActionRow(
+                    icon = Icons.Default.ContentPaste,
+                    label = "粘贴 $batchCount 项到此处",
+                    tint = Accent,
+                    onClick = onPasteBatchHere
+                )
+            }
             if (clipboard != null && node.entry.isDirectory) {
                 SheetActionRow(
                     icon = Icons.Default.ContentPaste,
@@ -1821,8 +2154,11 @@ private fun sanitizeExtractSubpath(raw: String): String? {
 private fun FileTreeRow(
     node: FileTreeNode,
     rowWidth: Dp,
+    selectionMode: Boolean,
+    selected: Boolean,
     onClick: () -> Unit,
-    onLongClick: () -> Unit
+    onLongClick: () -> Unit,
+    onToggleSelect: () -> Unit
 ) {
     val isDotfile = !node.isRoot && node.entry.name.startsWith(".")
     val decorationColor: Color? = when {
@@ -1830,16 +2166,35 @@ private fun FileTreeRow(
         isDotfile -> TextSecondary.copy(alpha = 0.55f)
         else -> null
     }
+    // 选中行给一层淡背景：只在多选态下出现，不影响日常浏览的素面。
+    val rowBg = if (selectionMode && selected) Accent.copy(alpha = 0.12f) else Color.Transparent
     Row(
         modifier = Modifier
             .width(rowWidth)
             .clip(RoundedCornerShape(10.dp))
+            .background(rowBg)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .padding(vertical = 6.dp)
             .padding(start = 8.dp, end = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Spacer(Modifier.width(ROW_INDENT * node.depth))
+        if (selectionMode) {
+            // 根节点不参与多选，用等宽占位保持右侧图标与文字对齐。
+            if (node.isRoot) {
+                Spacer(Modifier.width(26.dp))
+            } else {
+                Checkbox(
+                    checked = selected,
+                    onCheckedChange = { onToggleSelect() },
+                    modifier = Modifier.size(26.dp),
+                    colors = CheckboxDefaults.colors(
+                        checkedColor = Accent,
+                        uncheckedColor = TextSecondary.copy(alpha = 0.6f)
+                    )
+                )
+            }
+        }
         if (node.entry.isDirectory) {
             Icon(
                 imageVector = if (node.isExpanded) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowRight,
@@ -2151,4 +2506,291 @@ private fun decodeImageFile(file: File, maxDim: Int): android.graphics.Bitmap? {
         FileLogger.w("ImageViewer", "解码图片失败: ${file.absolutePath} -> ${e.message}")
         null
     }
+}
+
+/** 顶栏「导入」的固定落地目录。 */
+private const val IMPORT_TARGET_DIR = "/root/workspace"
+
+/**
+ * 从 SAF 的 content Uri 取显示名。
+ *
+ * 必须走 OpenableColumns 查询：`uri.lastPathSegment` 对 Downloads/相册这类 provider
+ * 返回的是内部 id（如 `msf:1000000123`），拿它当文件名会写出一堆乱码。
+ */
+private fun displayNameOf(context: android.content.Context, uri: android.net.Uri): String? {
+    if (uri.scheme == "file") return uri.lastPathSegment
+    val projection = arrayOf(android.provider.OpenableColumns.DISPLAY_NAME)
+    return runCatching {
+        context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+            if (!cursor.moveToFirst()) return@use null
+            val index = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+            if (index < 0) null else cursor.getString(index)
+        }
+    }.getOrNull()?.takeIf { it.isNotBlank() }
+}
+
+/**
+ * 去掉被祖先覆盖的路径：同时选中 `/a` 与 `/a/b` 时只留 `/a`。
+ *
+ * 批量删除/压缩都要求这份集合是「互不包含」的，否则会对同一个子树做两次操作。
+ * 按长度升序处理，保证祖先先进结果集。
+ */
+internal fun collapseNestedPaths(paths: List<String>): List<String> {
+    val kept = ArrayList<String>()
+    for (path in paths.sortedBy { it.count { ch -> ch == '/' } }) {
+        if (kept.none { path == it || path.startsWith("$it/") }) kept.add(path)
+    }
+    return kept
+}
+
+/** 批量删除二次确认。不列清单：选多了弹窗会撑爆屏幕，计数足够表达后果。 */
+@Composable
+private fun BatchDeleteDialog(count: Int, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("删除 $count 项") },
+        text = {
+            Text(
+                "选中的文件与文件夹将被永久删除，无法撤销。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text("删除", color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", color = TextSecondary) }
+        }
+    )
+}
+
+/** 批量压缩：把所有选中项打成一个 zip，落在第一个选中项的父目录下。 */
+@Composable
+private fun BatchCompressDialog(
+    targets: List<FileTreeNode>,
+    browseFileSystem: BrowseFileSystem?,
+    onDone: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var name by remember { mutableStateOf("archive.zip") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("压缩 ${targets.size} 项") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("压缩包名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                error?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFFF6B6B),
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (busy) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp))
+            } else {
+                TextButton(onClick = {
+                    val fs = browseFileSystem
+                    val zipName = if (name.endsWith(".zip", ignoreCase = true)) name else "$name.zip"
+                    if (zipName.isBlank() || zipName == ".zip" || zipName.contains('/')) {
+                        error = "名称不合法"
+                        return@TextButton
+                    }
+                    if (fs == null) {
+                        error = "文件系统未就绪"
+                        return@TextButton
+                    }
+                    val first = targets.firstOrNull() ?: return@TextButton
+                    val destDir = parentOf(first.path)
+                    val destPath = if (destDir == ROOT_PATH) "/$zipName" else "$destDir/$zipName"
+                    busy = true
+                    scope.launch {
+                        val outcome = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val dest = fs.hostFile(destPath)
+                                if (dest.exists()) throw IOException("$zipName 已存在")
+                                ArchiveCompressor.compressMany(
+                                    collapseNestedPaths(targets.map { it.path }).map { fs.hostFile(it) },
+                                    dest
+                                )
+                            }
+                        }
+                        busy = false
+                        outcome.fold(
+                            onSuccess = { onDone("✓ 已压缩为 $zipName") },
+                            onFailure = { error = it.message ?: "压缩失败" }
+                        )
+                    }
+                }) { Text("压缩", color = Accent) }
+            }
+        },
+        dismissButton = {
+            if (!busy) TextButton(onClick = onDismiss) { Text("取消", color = TextSecondary) }
+        }
+    )
+}
+
+/**
+ * 批量剪贴板状态条。
+ *
+ * 与单条 [ClipboardBar] 视觉同构，但文案带项数，让用户一眼分清「手上是 1 项还是 N 项」。
+ * 不做「点目录即粘贴」：侧边栏浏览时误触代价是文件被复制到错误位置，统一走长按菜单更稳。
+ */
+@Composable
+private fun BatchClipboardBar(
+    count: Int,
+    isCut: Boolean,
+    onClear: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = PanelAlt,
+        contentColor = TextPrimary,
+        shape = RoundedCornerShape(10.dp),
+        modifier = modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = if (isCut) Icons.Default.ContentCut else Icons.Default.ContentCopy,
+                contentDescription = null,
+                tint = Accent,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "已${if (isCut) "剪切" else "复制"} $count 项，长按目录粘贴",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(onClick = onClear, modifier = Modifier.size(32.dp)) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "取消",
+                    tint = TextSecondary,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+/** 批量粘贴的单条计划。 */
+internal data class BatchPasteItem(val source: String, val target: String, val name: String)
+
+/**
+ * 批量粘贴的执行计划。
+ *
+ * 把「能粘的」「粘不了的」「会覆盖的」在执行前一次性分好类，是为了让覆盖确认能一次问完：
+ * 逐条弹窗在批量场景下会连弹十几个对话框，用户只会无脑点确定。
+ */
+internal data class BatchPastePlan(
+    val dstParent: String,
+    val isCut: Boolean,
+    /** 可执行的条目（含会覆盖的）。 */
+    val items: List<BatchPasteItem>,
+    /** 执行前就已注定失败的项及原因，如「a 不能粘到自身内部」。 */
+    val skipped: List<String>,
+    /** 目标已存在的条目名，供确认弹窗展示。 */
+    val conflicts: List<String>
+)
+
+/**
+ * 构建批量粘贴计划。[exists] 注入是为了让这段纯逻辑可单测——真实实现是 [BrowseFileSystem.exists]，
+ * 它要 Context，没法在 JVM 单测里造。
+ */
+internal fun buildBatchPastePlan(
+    sources: List<String>,
+    dstParent: String,
+    isCut: Boolean,
+    exists: (String) -> Boolean
+): BatchPastePlan {
+    val items = ArrayList<BatchPasteItem>()
+    val skipped = ArrayList<String>()
+    val conflicts = ArrayList<String>()
+    for (src in sources) {
+        val name = src.substringAfterLast('/')
+        val target = if (dstParent == ROOT_PATH) "/$name" else "$dstParent/$name"
+        if (target == src || target.startsWith("$src/")) {
+            skipped.add("$name 不能粘到自身内部")
+            continue
+        }
+        if (exists(target)) conflicts.add(name)
+        items.add(BatchPasteItem(src, target, name))
+    }
+    return BatchPastePlan(dstParent, isCut, items, skipped, conflicts)
+}
+
+/**
+ * 批量粘贴的同名确认。
+ *
+ * 三个选项语义必须分清：「覆盖全部」删旧换新；「跳过同名」只粘不冲突的；
+ * 「取消」一项都不动。所以不能把后两者合并成一个「关闭」。
+ */
+@Composable
+private fun BatchConflictDialog(
+    plan: BatchPastePlan,
+    onOverwrite: () -> Unit,
+    onSkip: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val names = plan.conflicts
+    val preview = names.take(4).joinToString("、") +
+        if (names.size > 4) " 等 ${names.size} 项" else ""
+    val verb = if (plan.isCut) "移动" else "复制"
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text("${names.size} 项同名") },
+        text = {
+            Column {
+                Text(
+                    "目标目录已存在下列条目，继续${verb}会与它们冲突：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+                Text(
+                    preview,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextPrimary,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+                Text(
+                    "覆盖会先删除原有内容且无法撤销。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFFF6B6B),
+                    modifier = Modifier.padding(top = 10.dp)
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onOverwrite) { Text("覆盖全部", color = Color(0xFFFF6B6B)) }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = onSkip) { Text("跳过同名", color = Accent) }
+                TextButton(onClick = onCancel) { Text("取消", color = TextSecondary) }
+            }
+        }
+    )
 }

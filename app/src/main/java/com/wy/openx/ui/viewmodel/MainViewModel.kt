@@ -1658,12 +1658,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             slot.messages = current.toMutableList().also { it[idx] = updated }
             // 该消息已承载过思考就不重复开段（ensure 内部判重）。
             if (text.contains("<think")) ensureThinkingSegment(conversationId, last.id)
-            // 思考闭合（`</think` 出现）即收尾：正文一出现，这段思考必然已经吐完。
-            // 不等「工具调用前 / 整轮结束」——那会让标题停在「正在思考」继续跳秒。
-            // 只查增量 + 缓冲尾部窗口，不对长正文做全文扫描（本函数 150ms 一次）。
-            if ((text.takeLast(48) + buf.takeLast(48)).contains("</think")) {
-                finishThinkingSegment(conversationId)
-            }
         } else {
             val replyTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
             val assistantMessage = ChatMessageModel(
@@ -1677,8 +1671,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // 新建 assistant 消息 = 一段新思考的开始（推理模型先吐 `<thinking>`，
             // 工具循环里上一段已随工具消息收尾，故每条新消息对应一段）。
             if (text.contains("<think")) ensureThinkingSegment(conversationId, assistantMessage.id)
-            // 单帧就把整段思考（含 `</think`）吐完的短思考：同样立即收尾。
-            if (text.contains("</think")) finishThinkingSegment(conversationId)
         }
         // 已经在吐字 = 连接是通的，不可能还在「重连中」。
         //
@@ -3462,6 +3454,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             var lastCompletionTokens: Int? = null
             var lastCachedTokens = 0
             val requestStartTime = System.currentTimeMillis()
+            // 首字耗时（ttfb）：首个流式增量到达 - 请求发出。
+            // 只记首次，后续增量不再覆盖；思考与正文都算首字，否则推理模型的首字会被拉得很长。
+            var firstTokenAt = 0L
+            // 正文首块时刻：思考闭合后才开始吐正文。速度分母必须从它算起，
+            // 否则推理模型（先思考十几秒再吐字）的均速会被算成实际的几分之一。
+            var firstContentAt = 0L
+            // 速度分母：本次调用的流式窗口（首块 → 末块，毫秒）。
+            //
+            // 一轮可能含多次调用（工具循环），delta 之间的间隔里夹着工具执行等待
+            // （构建可达几分钟）。若用「整轮末块 - 整轮首块」相减，等待时间全落进分母，
+            // 而分子 completion_tokens 只属于单次调用，于是算出 0.3 t/s 这种荒谬值。
+            // 所以每次调用结束时结算一次并覆盖——最终留下的是最后一次调用的窗口，
+            // 与分子 perMessageTokens（最后一次调用的 completion_tokens）同尺度。
+            var lastDeltaAt = 0L
+            var lastCallGenMs = 0L
+            // 本次调用的流式起点；onCompletionTokens 触发即表示本次调用结束，此时结算并清零。
+            var callStartAt = 0L
             // 本轮实际用的提供商/模型（会话级模式下来自本会话 override）。
             // 统计埋点与缓存命中归属都用它，不能用 uiState.settings（那是前台槽投影）。
             val callProviderCfg = effectiveProviderFor(requestConversationId)
@@ -3657,8 +3666,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         lastCompletionTokens = ct
                     }
                     turnRequests++
+                    // 本次调用结束：结算它的流式窗口（覆盖），起点清零等下一次调用。
+                    if (callStartAt > 0L && lastDeltaAt > callStartAt) {
+                        lastCallGenMs = lastDeltaAt - callStartAt
+                    }
+                    callStartAt = 0L
                 },
                 onStreamDelta = { delta ->
+                    if (firstTokenAt == 0L) firstTokenAt = System.currentTimeMillis()
+                    lastDeltaAt = System.currentTimeMillis()
+                    if (callStartAt == 0L) callStartAt = lastDeltaAt
                     // 首次吐字前采集展示态快照，供「正文已流出后断网重试」精确回退（见 ChatRepository.onStreamReset）。
                     if (rq.streamResetBaseMessages == null) {
                         rq.streamResetBaseMessages = rq.messages
@@ -3696,6 +3713,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 .apply()
                         }
                     }
+                },
+                // 思考真正闭合（正文首次出现 / 流结束）时收尾计时。
+                // 由数据层的 acc.thinkingClosed 权威判定，不靠字符串猜：
+                // 思考内容里可能包含 `</thinking>` 字面量，字符串匹配会提前误判。
+                onThinkingClosed = {
+                    if (firstContentAt == 0L) firstContentAt = System.currentTimeMillis()
+                    finishThinkingSegment(requestConversationId)
                 },
                 historyMessages = projectedHistory,
                 // 检查点桶按本轮归属：并发下不能让 A 的文件写入落进 B 的桶。
@@ -3779,7 +3803,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     // 直接 copy(content=assistantText) 会把用户已看到的正文「吃掉」。取更长者。
                     val finalContent = if (lastMsg.content.isNotBlank() && lastMsg.content.length >= assistantText.length)
                         lastMsg.content else assistantText
-                    val updated = lastMsg.copy(content = finalContent, time = replyTime, tokens = perMessageTokens, inputTokens = perMessageInputTokens, cachedInputTokens = perMessageCachedInput, timeMs = elapsedTime)
+                    val ttfbMs = if (firstTokenAt > 0L) (firstTokenAt - requestStartTime).coerceAtLeast(0L) else null
+                    val contentMs = if (firstContentAt > 0L) (firstContentAt - requestStartTime).coerceAtLeast(0L) else null
+                    // 本条消息的生成窗口：正文首块 → 末块。速度分母只能用这个。
+                    val genMs = lastCallGenMs.takeIf { it > 0L }
+                    val updated = lastMsg.copy(content = finalContent, time = replyTime, tokens = perMessageTokens, inputTokens = perMessageInputTokens, cachedInputTokens = perMessageCachedInput, timeMs = elapsedTime, firstTokenMs = ttfbMs, firstContentMs = contentMs, genMs = genMs)
                     val msgs = current.toMutableList()
                     msgs[msgs.size - 1] = updated
                     editSlot(requestConversationId) { messages = msgs }
@@ -3790,7 +3818,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val assistantMessage = ChatMessageModel(
                         id = nextMessageId.incrementAndGet(), role = MessageRole.ASSISTANT,
                         author = "构建助手", time = replyTime, content = assistantText,
-                        tokens = perMessageTokens, inputTokens = perMessageInputTokens, cachedInputTokens = perMessageCachedInput, timeMs = elapsedTime
+                        tokens = perMessageTokens, inputTokens = perMessageInputTokens, cachedInputTokens = perMessageCachedInput, timeMs = elapsedTime,
+                        firstTokenMs = if (firstTokenAt > 0L) (firstTokenAt - requestStartTime).coerceAtLeast(0L) else null,
+                        firstContentMs = if (firstContentAt > 0L) (firstContentAt - requestStartTime).coerceAtLeast(0L) else null,
+                        genMs = lastCallGenMs.takeIf { it > 0L }
                     )
                     editSlot(requestConversationId) { messages = current + assistantMessage }
                     messageRepository.insert(conversationId, assistantMessage)

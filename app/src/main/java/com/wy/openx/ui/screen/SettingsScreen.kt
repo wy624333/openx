@@ -356,6 +356,7 @@ fun SettingsScreen(
     var bgFocalY by remember { mutableStateOf(settings.bgFocalY) }
     var bgImageScale by remember { mutableStateOf(settings.bgImageScale) }
     var showTimestamp by remember { mutableStateOf(settings.showTimestamp) }
+    var showTokenSpeed by remember { mutableStateOf(settings.showTokenSpeed) }
     var hapticFeedback by remember { mutableStateOf(settings.hapticFeedback) }
     var notifyOnComplete by remember { mutableStateOf(settings.notifyOnComplete) }
     var vibrateOnComplete by remember { mutableStateOf(settings.vibrateOnComplete) }
@@ -457,7 +458,7 @@ fun SettingsScreen(
             themeName = themeName, language = language, rules = rules,
             fontSize = fontSize, fontSizeCustomSp = fontSizeCustomSp,
             uiScalePreset = uiScalePreset, uiScaleCustom = uiScaleCustom,
-            showTimestamp = showTimestamp, hapticFeedback = hapticFeedback,
+            showTimestamp = showTimestamp, showTokenSpeed = showTokenSpeed, hapticFeedback = hapticFeedback,
             themeMode = themeMode,
             chatTextColorMode = chatTextColorMode,
             chatTextHexColor = chatTextHexColor,
@@ -511,7 +512,7 @@ fun SettingsScreen(
         apiKey, baseUrl, model, systemPrompt, rules,
         enableStream, autoToolCall, parallelToolCalls, showLogs,
         toolPermissionGlobalMode, reasoningEffortGlobalMode, modelGlobalMode,
-        language, themeName, fontSize, fontSizeCustomSp, uiScalePreset, uiScaleCustom, showTimestamp, hapticFeedback, notifyOnComplete,
+        language, themeName, fontSize, fontSizeCustomSp, uiScalePreset, uiScaleCustom, showTimestamp, showTokenSpeed, hapticFeedback, notifyOnComplete,
         themeMode, chatTextColorMode, chatTextHexColor,
         bgEnabled, bgSourceType, bgLocalPath, bgRemoteUrl, bgBlurSigma, bgOverlayAlpha,
         bgBrightness, bgFocalX, bgFocalY, bgImageScale,
@@ -1479,6 +1480,15 @@ fun SettingsScreen(
                         Text("每条消息下显示发送时间", fontSize = 11.sp, color = TextSecondary)
                     }
                     Switch(checked = showTimestamp, onCheckedChange = { showTimestamp = it },
+                        colors = SwitchDefaults.colors(checkedThumbColor = MaterialTheme.colorScheme.onPrimary, checkedTrackColor = Accent, uncheckedThumbColor = TextSecondary, uncheckedTrackColor = Border))
+                }
+                HorizontalDivider(color = Border.copy(alpha = 0.5f), thickness = 0.5.dp, modifier = Modifier.padding(vertical = 10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("显示令牌吞吐量统计", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                        Text("在回复下方显示首字耗时与平均生成速度", fontSize = 11.sp, color = TextSecondary)
+                    }
+                    Switch(checked = showTokenSpeed, onCheckedChange = { showTokenSpeed = it },
                         colors = SwitchDefaults.colors(checkedThumbColor = MaterialTheme.colorScheme.onPrimary, checkedTrackColor = Accent, uncheckedThumbColor = TextSecondary, uncheckedTrackColor = Border))
                 }
                 HorizontalDivider(color = Border.copy(alpha = 0.5f), thickness = 0.5.dp, modifier = Modifier.padding(vertical = 10.dp))

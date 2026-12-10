@@ -554,10 +554,20 @@ internal fun MarkdownBlockItem(
 ) {
     when (block.type) {
         BlockType.HEADING -> {
-            val sizes = mapOf(1 to 22.sp, 2 to 19.sp, 3 to 17.sp)
+            // 标题字号相对正文计算，不写绝对值：
+            // 1. 写死 22/19/17sp 时，用户在设置里选「小」字号（正文 13sp）标题仍是 22sp，
+            //    比例反倒变大，看起来更突凤；
+            // 2. 手机窄屏上 19sp 的二级标题往往一行放不下十个汉字，太占高度。
+            // 现在正文 14sp 时得到 17/16/15sp，层级仍分明但不再抢主体。
+            val base = baseFontSize.value
+            val headingSize = when (block.level.coerceIn(1, 3)) {
+                1 -> base + 3
+                2 -> base + 2
+                else -> base + 1
+            }
             InlineText(
                 text = block.content,
-                baseFontSize = sizes[block.level.coerceIn(1, 3)] ?: 17.sp,
+                baseFontSize = headingSize.sp,
                 color = bodyFg,
                 fontWeight = FontWeight.Bold,
                 lineHeightFactor = 1.4f,

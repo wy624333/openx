@@ -4,7 +4,7 @@ import androidx.room.Database
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
 
-@Database(entities = [MessageEntity::class, ConversationEntity::class, LlmCallRecordEntity::class, AIProviderEntity::class, TaskEntity::class], version = 21, exportSchema = false)
+@Database(entities = [MessageEntity::class, ConversationEntity::class, LlmCallRecordEntity::class, AIProviderEntity::class, TaskEntity::class], version = 24, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
     abstract fun conversationDao(): ConversationDao

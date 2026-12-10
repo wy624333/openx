@@ -36,6 +36,17 @@ data class ChatMessage(
     val inputTokens: Int? = null,
     val cachedInputTokens: Int? = null,
     val timeMs: Long? = null,
+    /** 请求发出到首个内容块到达的毫秒数；未采集到时为 null。 */
+    val firstTokenMs: Long? = null,
+    /** 正文首块到达时刻（思考闭合）。 */
+    val firstContentMs: Long? = null,
+    /**
+     * 本条消息自身的生成窗口（正文末块 - 首块，毫秒）。速度分母用它。
+     *
+     * 不能用 timeMs：那是整轮耗时，含工具执行等待（构建可达几分钟），
+     * 而 tokens 只是最后一次调用的 completion_tokens，两者尺度不同，相除会算出 0.3 t/s。
+     */
+    val genMs: Long? = null,
     val toolName: String? = null,
     val toolResult: String? = null
 )

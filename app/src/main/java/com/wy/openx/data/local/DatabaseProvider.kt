@@ -234,6 +234,22 @@ object DatabaseProvider {
         db.execSQL("ALTER TABLE ai_providers ADD COLUMN pluginId TEXT NOT NULL DEFAULT ''")
     }
 
+    // 令牌吞吐量统计：记录首字耗时，与 timeMs 一起算出平均生成速度。
+    // 可空列：历史消息没有这个值，展示层会自行降级为「只显示总耗时」。
+    private val MIGRATION_21_22 = Migration(21, 22) { db ->
+        db.execSQL("ALTER TABLE messages ADD COLUMN firstTokenMs INTEGER")
+    }
+
+    // 正文首块时刻：速度分母从它算起（排除思考阶段），否则推理模型的均速会被拉低到离谱。
+    private val MIGRATION_22_23 = Migration(22, 23) { db ->
+        db.execSQL("ALTER TABLE messages ADD COLUMN firstContentMs INTEGER")
+    }
+
+    // 单条消息的生成窗口：速度分母。整轮 timeMs 含工具执行等待，不能拿来算速度。
+    private val MIGRATION_23_24 = Migration(23, 24) { db ->
+        db.execSQL("ALTER TABLE messages ADD COLUMN genMs INTEGER")
+    }
+
 
     fun get(context: Context): AppDatabase {
         return instance ?: synchronized(this) {
@@ -242,7 +258,7 @@ object DatabaseProvider {
                 AppDatabase::class.java,
                 "agent_console.db"
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24)
                 // 不再使用 fallbackToDestructiveMigration：
                 // 缺失迁移时应显式报错而非静默清空用户全部聊天记录。
                 // 新增 schema 时必须补写 Migration，否则升级将崩溃（可感知、可修复）。

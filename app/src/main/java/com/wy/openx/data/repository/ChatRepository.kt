@@ -698,7 +698,8 @@ class ChatRepository {
     }
 
     private suspend fun handleSseObject(
-        obj: JsonObject, acc: SseAcc, emit: ((String) -> Unit)?
+        obj: JsonObject, acc: SseAcc, emit: ((String) -> Unit)?,
+        onThinkingClosed: (() -> Unit)? = null
     ) {
         throwIfStreamError(obj)
         obj.get("usage")?.takeIf { it is JsonObject }?.asJsonObject?.let { u ->
@@ -751,6 +752,7 @@ class ChatRepository {
                     acc.thinkingClosed = true
                     acc.fullText.append("</thinking>")
                     emit?.let { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { it("</thinking>") } }
+                    onThinkingClosed?.invoke()
                 }
                 acc.fullText.append(content)
                 acc.rawContent.append(content)
@@ -810,7 +812,8 @@ class ChatRepository {
     /** 单次 SSE 尝试：建请求 → 执行 → 首字节看门狗 → 逐行读取解析。失败抛异常由外层重试。 */
     private suspend fun sseOnce(
         ctx: ProviderCallContext, body: RequestBody, bodyPreview: String, enableCache: Boolean,
-        emit: ((String) -> Unit)?, key: String
+        emit: ((String) -> Unit)?, key: String,
+        onThinkingClosed: (() -> Unit)? = null
     ): SseAcc {
         val request = buildChatRequest(ctx, body, enableCache, key)
         // AI 完整请求日志：记录 URL 与请求体预览（不含 Key），返回序号用于配对响应/错误。
@@ -843,7 +846,7 @@ class ChatRepository {
                     if (acc.rawSse.length < 2_000_000) { acc.rawSse.append(data).append('\n') }
                     val obj = runCatching { gson.fromJson(data, JsonObject::class.java) }.getOrNull() ?: return@readSse
                     try {
-                        handleSseObject(obj, acc, emit)
+                        handleSseObject(obj, acc, emit, onThinkingClosed)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: StreamApiException) {
@@ -862,6 +865,7 @@ class ChatRepository {
                 if (acc.thinkingStarted && !acc.thinkingClosed) {
                     acc.thinkingClosed = true
                     acc.fullText.append("</thinking>")
+                    onThinkingClosed?.invoke()
                 }
                 // 冲刷暂扣的正文尾部：非 XML 路径下，最后 XML_MARKER_HOLDBACK 个字符尚未输出，
                 // 流结束时补发；XML 路径下这些是调用文本的一部分，已被抑制、不补发。
@@ -886,7 +890,8 @@ class ChatRepository {
      */
     private suspend fun sseCallWithRetry(
         ctx: ProviderCallContext, payload: Any, enableCache: Boolean,
-        emit: ((String) -> Unit)?, onKeySwitch: ((KeySwitchResult) -> Unit)? = null
+        emit: ((String) -> Unit)?, onKeySwitch: ((KeySwitchResult) -> Unit)? = null,
+        onThinkingClosed: (() -> Unit)? = null
     ): SseAcc {
         var key = ctx.apiKey
         var attempt = 0
@@ -912,7 +917,7 @@ class ChatRepository {
                 { s -> emitted = true; inner(if (maskOutbound) outboundMasker.restore(s) else s) }
             }
             try {
-                val acc = sseOnce(ctx, body, bodyPreview, enableCache, wrapped, key)
+                val acc = sseOnce(ctx, body, bodyPreview, enableCache, wrapped, key, onThinkingClosed)
                 if (maskOutbound) {
                     // 1) 增量流末尾被 restore() 抱住的尾巴补给 UI（否则最后几个字会丢）
                     val tail = outboundMasker.flush()
@@ -1006,6 +1011,8 @@ class ChatRepository {
         onStreamDelta: ((String) -> Unit)? = null,
         onToolCallRequest: (suspend (String, String) -> Boolean)? = null,
         onCacheHit: ((Boolean, Int) -> Unit)? = null,
+        /** 思考段闭合回调（正文首次出现或流结束），用于 UI 及时收尾思考计时。 */
+        onThinkingClosed: (() -> Unit)? = null,
         historyMessages: List<ChatMessageDto> = emptyList(),
         /** 强制使用指定提供商（如「默认模型」里的压缩/起标题专用模型，selectedModel 已就位）。null 沿用当前激活提供商。 */
         forcedProvider: com.wy.openx.data.model.AIProviderConfig? = null,
@@ -1020,7 +1027,7 @@ class ChatRepository {
         contextWindowTokens: Int = 0
     ): Result<String> {
         return try {
-            Result.success(runChat(settings, userMessage, imageBase64, tools, toolRegistry, onToolCall, onToolResult, onTokens, onContextTokens, onCompletionTokens, onStreamDelta, onToolCallRequest, onCacheHit, historyMessages, forcedProvider, checkpointTurnId, conversationId, contextWindowTokens))
+            Result.success(runChat(settings, userMessage, imageBase64, tools, toolRegistry, onToolCall, onToolResult, onTokens, onContextTokens, onCompletionTokens, onStreamDelta, onToolCallRequest, onCacheHit, onThinkingClosed, historyMessages, forcedProvider, checkpointTurnId, conversationId, contextWindowTokens))
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) { Result.failure(e) }
     }
@@ -1110,9 +1117,10 @@ class ChatRepository {
         onStreamDelta: ((String) -> Unit)?,
         onToolCallRequest: (suspend (String, String) -> Boolean)? = null,
         onCacheHit: ((Boolean, Int) -> Unit)? = null,
+        /** 思考段闭合回调，透传给 [streamChat]。 */
+        onThinkingClosed: (() -> Unit)? = null,
         historyMessages: List<ChatMessageDto>,
-        forcedProvider: com.wy.openx.data.model.AIProviderConfig? = null,
-        checkpointTurnId: Long = 0L,
+        forcedProvider: com.wy.openx.data.model.AIProviderConfig? = null,        checkpointTurnId: Long = 0L,
         conversationId: Long = 0L,
         contextWindowTokens: Int = 0
     ): String {
@@ -1143,7 +1151,7 @@ class ChatRepository {
                 onToolCall, onToolResult, onTokens, onContextTokens, onCompletionTokens, onStreamDelta, onToolCallRequest, onCacheHit, historyMessages, enableCache)
         } else if (settings.enableStream && onStreamDelta != null) {
             streamChat(callCtx, fullSystemPrompt, userMessage, imageBase64,
-                settings.temperature, settings.maxTokens.toIntOrNull(), onStreamDelta, tools, toolRegistry, onToolCall, onToolResult, onTokens, onContextTokens, onCompletionTokens, onToolCallRequest, onCacheHit, historyMessages, enableCache)
+                settings.temperature, settings.maxTokens.toIntOrNull(), onStreamDelta, tools, toolRegistry, onToolCall, onToolResult, onTokens, onContextTokens, onCompletionTokens, onToolCallRequest, onCacheHit, historyMessages, enableCache, onThinkingClosed = onThinkingClosed)
         } else {
             syncChat(callCtx, fullSystemPrompt, userMessage, imageBase64,
                 settings.temperature, settings.maxTokens.toIntOrNull(), tools, toolRegistry, onToolCall, onToolResult, onTokens, onContextTokens, onCompletionTokens, onToolCallRequest, onCacheHit, historyMessages, enableCache)
@@ -1360,7 +1368,15 @@ class ChatRepository {
         /** 子代理工具轮次上限；0 = 不限（沿用主链路「跑到模型不再调工具」）。 */
         maxToolRounds: Int = 0,
         /** 子代理角色权限：返回非 null 表示拒绝该调用（工具名, 参数 JSON）。 */
-        toolPolicy: ((String, String) -> String?)? = null
+        toolPolicy: ((String, String) -> String?)? = null,
+        /**
+         * 思考段真正闭合时回调（正文首次出现或流结束）。
+         *
+         * 为什么需要它：UI 层无法靠字符串猜——思考内容里完全可能包含 `</thinking>` 字面量
+         * （模型在讨论这段代码时就会写），一旦把字面量当闭合标记，思考计时会提前结束、
+         * 后续思考因判重不再开段而拼接错乱。只有本层 `acc.thinkingClosed` 是权威状态。
+         */
+        onThinkingClosed: (() -> Unit)? = null
     ): String {
         val model = ctx.model
         val msgs = buildList {
@@ -1378,7 +1394,7 @@ class ChatRepository {
 
         return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             val acc = try {
-                sseCallWithRetry(ctx, payload, enableCache, onStreamDelta)
+                sseCallWithRetry(ctx, payload, enableCache, onStreamDelta, onThinkingClosed = onThinkingClosed)
             } catch (e: Exception) {
                 // HTTP 400 时尝试去掉 tools 降级重试（兼容不支持工具调用的模型）
                 if (tools != null && e.message?.contains("HTTP 400") == true) {
@@ -1388,7 +1404,7 @@ class ChatRepository {
                         maxTokens = maxTokens, tools = null, toolChoice = null, reasoningEffort = currentReasoningEffort(ctx),
                         promptCacheKey = if (ctx.openaiChatCacheKey) ctx.sessionId else null)
                     try {
-                        sseCallWithRetry(ctx, fallbackPayload, enableCache, onStreamDelta)
+                        sseCallWithRetry(ctx, fallbackPayload, enableCache, onStreamDelta, onThinkingClosed = onThinkingClosed)
                     } catch (fe: Exception) {
                         // 流式(无tools)仍失败 → 完全放弃流式，改用非流式 syncChat 兜底（兼容不支持流式/工具组合的模型）
                         Log.w(TAG, "streamChat 降级(无tools,流式)也失败，改用非流式兜底: ${fe.message?.take(100)}")

@@ -74,6 +74,7 @@ class SettingsStore(private val context: Context) {
             bgFocalY = (prefs[Keys.bgFocalY] ?: 0f).coerceIn(-1f, 1f),
             bgImageScale = (prefs[Keys.bgImageScale] ?: 1f).coerceIn(1f, 3f),
             showTimestamp = prefs[Keys.showTimestamp] ?: false,
+            showTokenSpeed = prefs[Keys.showTokenSpeed] ?: true,
             hapticFeedback = prefs[Keys.hapticFeedback] ?: true,
             notifyOnComplete = prefs[Keys.notifyOnComplete] ?: false,
             vibrateOnComplete = prefs[Keys.vibrateOnComplete] ?: false,
@@ -179,6 +180,7 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.bgFocalY] = settings.bgFocalY.coerceIn(-1f, 1f)
             prefs[Keys.bgImageScale] = settings.bgImageScale.coerceIn(1f, 3f)
             prefs[Keys.showTimestamp] = settings.showTimestamp
+            prefs[Keys.showTokenSpeed] = settings.showTokenSpeed
             prefs[Keys.hapticFeedback] = settings.hapticFeedback
             prefs[Keys.notifyOnComplete] = settings.notifyOnComplete
             prefs[Keys.vibrateOnComplete] = settings.vibrateOnComplete
@@ -293,6 +295,7 @@ class SettingsStore(private val context: Context) {
         val bgFocalY = floatPreferencesKey("bg_focal_y")
         val bgImageScale = floatPreferencesKey("bg_image_scale")
         val showTimestamp = booleanPreferencesKey("show_timestamp")
+        val showTokenSpeed = booleanPreferencesKey("show_token_speed")
         val hapticFeedback = booleanPreferencesKey("haptic_feedback")
         val notifyOnComplete = booleanPreferencesKey("notify_on_complete")
         val vibrateOnComplete = booleanPreferencesKey("vibrate_on_complete")
@@ -353,6 +356,8 @@ class SettingsStore(private val context: Context) {
         val fileTreeExpanded = stringPreferencesKey("file_tree_expanded")
         val fileTreeScrollIndex = intPreferencesKey("file_tree_scroll_index")
         val fileTreeScrollOffset = intPreferencesKey("file_tree_scroll_offset")
+        val fileTreeShowHidden = booleanPreferencesKey("file_tree_show_hidden")
+        val fileTreeSortMode = stringPreferencesKey("file_tree_sort_mode")
 
         fun parseExternal(json: String?): List<com.wy.openx.data.model.ExternalWorkspace> {
             if (json.isNullOrBlank()) return emptyList()
@@ -403,7 +408,9 @@ class SettingsStore(private val context: Context) {
         return FileTreeUiState(
             expandedPaths = expanded,
             firstVisibleItemIndex = prefs[Keys.fileTreeScrollIndex] ?: 0,
-            firstVisibleItemScrollOffset = prefs[Keys.fileTreeScrollOffset] ?: 0
+            firstVisibleItemScrollOffset = prefs[Keys.fileTreeScrollOffset] ?: 0,
+            showHidden = prefs[Keys.fileTreeShowHidden] ?: true,
+            sortMode = prefs[Keys.fileTreeSortMode] ?: "NAME"
         )
     }
 
@@ -412,6 +419,8 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.fileTreeExpanded] = Gson().toJson(state.expandedPaths.toList())
             prefs[Keys.fileTreeScrollIndex] = state.firstVisibleItemIndex
             prefs[Keys.fileTreeScrollOffset] = state.firstVisibleItemScrollOffset
+            prefs[Keys.fileTreeShowHidden] = state.showHidden
+            prefs[Keys.fileTreeSortMode] = state.sortMode
         }
     }
 }
@@ -419,5 +428,9 @@ class SettingsStore(private val context: Context) {
 data class FileTreeUiState(
     val expandedPaths: Set<String> = emptySet(),
     val firstVisibleItemIndex: Int = 0,
-    val firstVisibleItemScrollOffset: Int = 0
+    val firstVisibleItemScrollOffset: Int = 0,
+    /** 是否显示 .gitignore、dotfile 等隐藏项；默认 true 保持历史行为。 */
+    val showHidden: Boolean = true,
+    /** 排序方式，存枚举名（如 "NAME"）避免 data 层依赖 UI 枚举。 */
+    val sortMode: String = "NAME"
 )

@@ -170,17 +170,55 @@ object ArchiveCompressor {
         }
     }
 
-    private fun collect(source: File, prefix: String, zip: ZipOutputStream) {
+    /**
+     * 把多个条目打成一个 zip（多选批量压缩）。
+     *
+     * 来自不同目录的同名条目会在 zip 里加「 (2)」「 (3)」后缀避免重名覆盖，
+     * 其余层级仍用真实目录名，解压后结构与原位置一致。
+     */
+    fun compressMany(
+        sources: List<File>,
+        destZip: File,
+        level: Int = Deflater.DEFAULT_COMPRESSION
+    ): Int {
+        val present = sources.filter { it.exists() }
+        if (present.isEmpty()) throw IOException("没有可压缩的条目")
+        destZip.parentFile?.mkdirs()
+        var count = 0
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(destZip))).use { zip ->
+            zip.setLevel(level)
+            val used = mutableSetOf<String>()
+            for (source in present) {
+                var rootName = source.name
+                var n = 2
+                while (!used.add(rootName)) {
+                    rootName = "${source.name} ($n)"
+                    n++
+                }
+                collect(source, "", zip, rootName)
+                count++
+            }
+        }
+        return count
+    }
+
+    private fun collect(
+        source: File,
+        prefix: String,
+        zip: ZipOutputStream,
+        /** 顶层条目的归档名；为 null 时用 [source] 的真实名字。 */
+        rootName: String? = null
+    ) {
         if (source.isDirectory) {
-            val dirEntry = "$prefix${source.name}/"
+            val dirEntry = "$prefix${rootName ?: source.name}/"
             zip.putNextEntry(ZipEntry(dirEntry))
             zip.closeEntry()
             val files = source.listFiles() ?: return
             for (f in files) {
-                collect(f, "$dirEntry", zip)
+                collect(f, dirEntry, zip)
             }
         } else {
-            zip.putNextEntry(ZipEntry("$prefix${source.name}"))
+            zip.putNextEntry(ZipEntry("$prefix${rootName ?: source.name}"))
             source.inputStream().use { it.copyTo(zip) }
             zip.closeEntry()
         }

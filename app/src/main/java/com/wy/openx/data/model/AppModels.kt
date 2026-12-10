@@ -29,6 +29,16 @@ data class ChatMessageModel(
     val inputTokens: Int? = null,
     val cachedInputTokens: Int? = null,
     val timeMs: Long? = null,
+    /**
+     * 请求发出到首个内容块到达的毫秒数（含思考阶段，避免推理模型的首字被拉长）。
+     * 与 [timeMs] 一起算出平均生成速度：速度 = tokens / (timeMs - firstTokenMs)。
+     * 未采集到（非流式/失败）时为 null，此时不展示速度。
+     */
+    val firstTokenMs: Long? = null,
+    /** 正文首块到达时刻（思考闭合）。 */
+    val firstContentMs: Long? = null,
+    /** 本条消息自身的生成窗口（正文末块 - 首块，毫秒）。速度分母用它，不用整轮 timeMs。 */
+    val genMs: Long? = null,
     val toolCallId: String? = null,
     val toolName: String? = null,
     val toolArguments: String? = null,
@@ -113,8 +123,6 @@ data class ToolCallModel(
     val detail: String,
     val state: String
 )
-
-data class StatModel(val label: String, val value: String)
 
 data class ApiPreset(
     val name: String, val provider: String,
@@ -343,6 +351,13 @@ data class AppSettings(
     /** 图片缩放（1..3），预览里双指缩放的持久化值。 */
     val bgImageScale: Float = 1f,
     val showTimestamp: Boolean = false,
+    /**
+     * 在每条 AI 回复的 token 统计后追加「首字耗时 + 平均生成速度」。
+     *
+     * 默认开：这两个数值是判断渠道质量的关键依据（首字慢=线路/排队，速度慢=限速），
+     * 而它只占一行字，不需要时为省空间可关。
+     */
+    val showTokenSpeed: Boolean = true,
     val hapticFeedback: Boolean = true,
     val notifyOnComplete: Boolean = false,
     val vibrateOnComplete: Boolean = false,
