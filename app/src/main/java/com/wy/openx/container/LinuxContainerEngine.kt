@@ -67,7 +67,7 @@ data class ProotInvocation(
 }
 
 /**
- * 手动 DI 单例（openx 无 Hilt）。构造参数与 AiCode 的 @Inject 构造一致，只是不标注解。
+ * 手动 DI 单例（openx 无 Hilt）。构造参数保持可注入风格，只是不标注解。
  */
 class LinuxContainerEngine(
     private val context: android.content.Context,
@@ -425,7 +425,7 @@ class LinuxContainerEngine(
      * 启动看门狗：等待 [timeoutMs] 后若进程仍存活，则标记超时并优雅→强制终止，借此解除
      * 调用方阻塞中的 readLine。返回的 [Job] 由调用方在正常结束时 cancel 掉。
      *
-     * 与 AiCode 的区别：暂无可触发在途计数的调用方（credential 桥接在后续子项目接入），
+     * 暂无可触发在途计数的调用方（credential 桥接在后续子项目接入），
      * [credentialPromptInFlight] 恒为 0，走正常超时分支；字段与 [incPromptInFlight]/
      * [decPromptInFlight] 保留供后续扩展。
      */

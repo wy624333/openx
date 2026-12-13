@@ -6,6 +6,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -18,13 +19,28 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.wy.openx.ui.theme.Accent
 import com.wy.openx.ui.theme.Border
+import com.wy.openx.ui.theme.TextSecondary
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /** 圆环外径（触摸区）。比参考实现的 22dp 略大，因为 openx 这行图标是 20dp、间距紧，太小会看不清。 */
 val ContextRingSize = 26.dp
+
+/** 环本体直径（不含触摸留白）。 */
+private val ContextRingInnerSize = 20.dp
+
+/**
+ * 环内百分比数字字号。
+ *
+ * 8sp 是为「100」三位数在 20dp 圆环里留出环宽（2.4dp）后的内容区宽度。
+ * 再大会压到环上、再小在 1080p 屏上不可读。
+ */
+private val ContextRingPercentFontSize = 8.sp
 
 /**
  * 上下文用量圆环
@@ -36,6 +52,9 @@ val ContextRingSize = 26.dp
  * - 轨道色由 `PanelAlt`（与背景太接近）改为**半透明描边色**，让"没被占用的部分"也能看出是个环。
  *
  * 三段告警语义保留：≥85% 琥珀、≥100% 红，这是这个控件最主要的信息量。
+ *
+ * 圆环中心额外显示百分比整数（如 20）：环形进度只能表达「大概多少」，
+ * 具体数字要靠长按浮层才能看到；直接在环内标数字，瞄一眼就知道用量。
  */
 @Composable
 fun ContextUsageRing(
@@ -73,7 +92,7 @@ fun ContextUsageRing(
             .semantics { contentDescription = "上下文用量" },
         contentAlignment = Alignment.Center
     ) {
-        Canvas(modifier = Modifier.size(20.dp)) {
+        Canvas(modifier = Modifier.size(ContextRingInnerSize)) {
             val strokeWidth = 2.4.dp.toPx()
             val radius = (min(size.width, size.height) - strokeWidth) / 2f
             val center = Offset(size.width / 2f, size.height / 2f)
@@ -97,5 +116,15 @@ fun ContextUsageRing(
                 )
             }
         }
+        // 百分比数字叠在环中心。用 roundToInt 而非 toInt：
+        // 19.6% 显成 19 会让人觉得「还没到 20」，显 20 更符合直觉。
+        // 超过 100% 不截断（真实溢出量本身就是需要看到的信息）。
+        Text(
+            text = (safeRatio * 100f).roundToInt().toString(),
+            color = TextSecondary,
+            fontSize = ContextRingPercentFontSize,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1
+        )
     }
 }

@@ -20,7 +20,7 @@ import org.junit.Test
  * 整个数组右移。同一句 `subList(mark, …)` 前后指向完全不同的消息 →
  * 增量突变 → 数字掉下去又弹回来。
  *
- * ## 正确口径（对齐 AiCode `ContextCompactor`：`lastInputTokens.takeIf{it>0} ?: 估算`）
+ * ## 正确口径（`ContextCompactor`：`lastInputTokens.takeIf{it>0} ?: 估算`）
  *
  * `有真实上报: 上次真实值 + (本次估算 - 上次估算)（不低于上次真实值）；无上报: 纯估算`
  *

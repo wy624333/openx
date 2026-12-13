@@ -23,7 +23,7 @@ import org.junit.Test
  * 用户看到的症状就是「压缩卡跑到最上面、历史不见了」。`seq` 是与 id 解耦的
  * 会话内单调显示序，本测试把「id 乱序时显示序仍然正确」锁死。
  *
- * 同时覆盖 marker/summary 成对写入这一对齐 AiCode-RC2 的不变量。
+ * 同时覆盖 marker/summary 成对写入这一不变量。
  */
 class CompactionDisplayOrderTest {
 
@@ -154,7 +154,7 @@ class CompactionDisplayOrderTest {
 
     @Test
     fun `折叠消息的渲染与普通消息无差别`() {
-        // 对齐 AiCode-RC2：展示层不区分 isCompacted —— 被压缩消息就是普通气泡。
+        // 展示层不区分 isCompacted —— 被压缩消息就是普通气泡。
         // 这里锁住「folded 只影响进不进请求，不影响 UI 分组结果」。
         val foldedMsg = ChatMessageModel(
             id = 5L, role = MessageRole.USER, author = "我", time = "10:00",

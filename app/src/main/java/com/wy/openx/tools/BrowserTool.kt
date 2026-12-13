@@ -17,7 +17,7 @@ import java.io.File
  * AI 可控的内置浏览器工具。
  *
  * 
- * - openx 工具契约为 `execute(Map<String, Any>): String`（AiCode 为 `ToolResult` + `JsonElement`）；
+ * - openx 工具契约为 `execute(Map<String, Any>): String`；
  * - JSON 由 kotlinx.serialization 改为 Gson；
  * - 截图落盘路径由 FileAccessProvider 改为直接写宿主工作区（`filesDir/workspace/browser-screenshots`），
  *   与 openx 文件工具容器路径 `/root/workspace/...` 对应。

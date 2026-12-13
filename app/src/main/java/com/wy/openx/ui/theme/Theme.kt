@@ -476,7 +476,7 @@ val UserBubbleFg get() = currentThemeColors.onPrimaryContainer
 /** 代码/工具结果块背景（浅米主题 ≈ #F8F8F3） */
 val CodeBg get() = currentThemeColors.surfaceVariant.copy(alpha = 0.6f)
 
-/** Git 提交拓扑图泳道调色板（8 色循环，移植自 AiCode-main GitLanePalette）。 */
+/** Git 提交拓扑图泳道调色板（8 色循环）。 */
 object GitLanePalette {
     val colors = listOf(
         Color(0xFF2563EB), // 经典蓝

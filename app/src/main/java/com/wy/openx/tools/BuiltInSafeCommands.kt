@@ -22,8 +22,6 @@ package com.wy.openx.tools
  *
  * **安全兜底**：用户可在管理界面加 DENY 规则覆盖本白名单（DENY 在评估中优先于一切 ALLOW，含内置）。
  * 非可静态判定的命令（含命令替换/分组/绝对路径重定向）不走本白名单，仍弹窗。
- *
- * 移植自 AiCode 1.12.0-rc1 `BuiltInSafeCommands`。
  */
 object BuiltInSafeCommands {
 

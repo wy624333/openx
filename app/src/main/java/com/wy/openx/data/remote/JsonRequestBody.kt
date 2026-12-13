@@ -4,6 +4,7 @@ import com.google.gson.Gson
 import okhttp3.MediaType
 import okhttp3.RequestBody
 import okio.BufferedSink
+import java.io.IOException
 import java.io.Writer
 
 /**
@@ -45,9 +46,25 @@ class JsonRequestBody(
         // 再 flush 一次推到底层 sink。
         val writer = sink.outputStream().writer(Charsets.UTF_8)
         val jsonWriter = gson.newJsonWriter(writer)
-        gson.toJson(payload, payload.javaClass, jsonWriter)
-        jsonWriter.flush()
-        writer.flush()
+        try {
+            gson.toJson(payload, payload.javaClass, jsonWriter)
+            jsonWriter.flush()
+            writer.flush()
+        } catch (e: com.google.gson.JsonIOException) {
+            // 把「写 socket 时的 IO 故障」解包成 IOException 重新抛出。
+            //
+            // Gson 会把底层 IO 异常包成 JsonIOException，而它继承 **RuntimeException**
+            // 而非 IOException。这层包装会让**所有**基于 `catch (IOException)` 的重试失效：
+            // OkHttp 的 RetryAndFollowUpInterceptor 只接 IOException，于是写请求体阶段
+            // 碰到的 Broken pipe 直接冒到业务层（真机日志：POST 后 28ms 抛
+            // `JsonIOException: SocketException: Broken pipe`，而重发一次就成功）。
+            //
+            // 只解包 cause 确实是 IOException 的情况：JsonIOException 也可能表示
+            // 序列化逻辑错误（如循环引用），那类不该被当成网络故障重试。
+            val cause = e.cause
+            if (cause is IOException) throw cause
+            throw e
+        }
     }
 
     /** 只统计 UTF-8 字节数、不保存任何内容的 Writer。 */

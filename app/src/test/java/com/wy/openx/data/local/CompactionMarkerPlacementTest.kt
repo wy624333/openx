@@ -24,7 +24,7 @@ import org.junit.Test
  *
  * ## 正确布局
  *
- * 对齐 AiCode-RC2：`ContextCompactor` 给 marker/摘要用 `nextTimestamp()`，严格晚于
+ * `ContextCompactor` 给 marker/摘要用 `nextTimestamp()`，严格晚于
  * **包括保留尾在内**的一切；`orderHistoryEntities` 那种「compaction 在前」只用于
  * **构造模型请求**，不用于展示。故：
  *

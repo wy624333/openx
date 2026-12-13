@@ -1,7 +1,13 @@
 package com.wy.openx.data.remote
 
 import com.google.gson.JsonElement
+import com.google.gson.JsonNull
+import com.google.gson.JsonParser
+import com.google.gson.TypeAdapter
+import com.google.gson.annotations.JsonAdapter
 import com.google.gson.annotations.SerializedName
+import com.google.gson.stream.JsonReader
+import com.google.gson.stream.JsonWriter
 import com.wy.openx.tools.ToolCall
 import com.wy.openx.tools.ToolDef
 import kotlin.jvm.Transient
@@ -33,9 +39,46 @@ data class StreamOptions(
     @SerializedName("include_usage") val includeUsage: Boolean = true
 )
 
+/**
+ * 让 [ChatMessageDto.content] 在「无正文」时仍序列化出显式 `null`，而不是把字段整个丢掉。
+ *
+ * Gson 内置的 JsonElement 适配器在 `serializeNulls=false` 下遇到 JsonNull 会连字段名一起
+ * 跳过；本适配器只在写 null 的那一刻临时打开 `serializeNulls`，不影响请求体里其他可选字段
+ * （`tool_calls`、`reasoning_content` 等仍照旧省略）。
+ */
+class ContentOrNullAdapter : TypeAdapter<JsonElement>() {
+    override fun write(out: JsonWriter, value: JsonElement?) {
+        if (value == null || value is JsonNull) {
+            val prev = out.getSerializeNulls()
+            out.setSerializeNulls(true)
+            out.nullValue()
+            out.setSerializeNulls(prev)
+        } else {
+            out.jsonValue(value.toString())
+        }
+    }
+
+    override fun read(input: JsonReader): JsonElement? = JsonParser.parseReader(input)
+}
+
 data class ChatMessageDto(
     @SerializedName("role") val role: String,
-    @SerializedName("content") val content: JsonElement?,
+    /**
+     * 消息正文。**必须保证序列化后 `content` 字段存在**，即使是无正文的
+     * `assistant + tool_calls` 消息也得发显式 `null`。
+     *
+     * 两个坑叠在一起才会发现：
+     * 1. Gson 默认 `serializeNulls=false`，对 [JsonNull] 走 `nullValue()` 时会把**字段名
+     *    一起跳过**（实测：`{"role":"assistant","tool_calls":[...]}`，无 content）；
+     * 2. 字段为可空时，Kotlin null 更早被跳过，连自定义适配器都不会被调用。
+     * 上游按严格 schema 校验时会直接 400：`messages[N]: missing field content`。
+     *
+     * 所以这里同时做两件事：类型改成非空（默认 [JsonNull]，让编译器拦住任何传 null 的写法）
+     * + 挂 [ContentOrNullAdapter] 把无正文序列化成显式 `null`。
+     */
+    @JsonAdapter(ContentOrNullAdapter::class)
+    @SerializedName("content")
+    val content: JsonElement = JsonNull.INSTANCE,
     @SerializedName("tool_call_id") val toolCallId: String? = null,
     @SerializedName("tool_calls") val toolCalls: List<ToolCall>? = null,
     /**

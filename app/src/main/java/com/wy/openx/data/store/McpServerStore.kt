@@ -11,7 +11,7 @@ import java.io.File
 
 /**
  * MCP Server 配置：远程 HTTP（url）或本地进程（command），见 [isStdio]/
- * [isHttp] 推断。兼容 aicode-main 的 McpServerConfig 字段。
+ * [isHttp] 推断。
  *
  * @param description 功能说明（安装时从预设/对话框带入，供管理页展示「这个 Server 是干嘛的」）
  * @param url 远程 Streamable HTTP 端点（HTTP 传输用）
@@ -85,11 +85,11 @@ enum class McpScope { GLOBAL, PROJECT }
 data class McpServerEntry(val config: McpServerConfig, val scope: McpScope)
 
 /**
- * MCP Server 仓库：两级配置，均为 aicode 同款 `{"mcpServers":{name:{...}}}` 格式
+ * MCP Server 仓库：两级配置，均为 `{"mcpServers":{name:{...}}}` 格式
  * （可由文件浏览查看/编辑、容器内 AI 读写）：
  * - 全局：`<filesDir>/openx/mcp.json`（跨项目、跨升级保留）；
- * - 项目级：`<filesDir>/workspace/.aicode/mcp.json`（随工作区走，容器内对应
- *   `/root/workspace/.aicode/mcp.json`，AI 可直接读写）。
+ * - 项目级：`<filesDir>/workspace/.openx/mcp.json`（随工作区走，容器内对应
+ *   `/root/workspace/.openx/mcp.json`，AI 可直接读写）。
  *
  * 生效配置 = 全局 + 项目合并，**项目级优先**，同名时项目项覆盖全局项；条目带来源
  * 作用域供 UI 标注。内置服务（builtin）只属于全局，不落盘，读取时自动合并（仅改
@@ -102,7 +102,8 @@ class McpServerStore(context: Context) {
     companion object {
         private const val TAG = "McpServerStore"
         private const val CONFIG_FILE = "mcp.json"
-        private const val AICODE_DIR = ".aicode"
+        private const val OPENX_DIR = ".openx"
+        private const val LEGACY_AICODE_DIR = ".aicode"
         private const val LEGACY_SP_NAME = "mcp_servers"
 
         val BUILTIN_SERVERS = listOf(
@@ -116,9 +117,43 @@ class McpServerStore(context: Context) {
     private val globalFile: File
         get() = File(File(appContext.filesDir, "openx"), CONFIG_FILE)
 
-    /** 项目级配置文件：`filesDir/workspace/.aicode/mcp.json`（容器内 `/root/workspace/.aicode/mcp.json`）。 */
+    /** 项目级配置文件：`filesDir/workspace/.openx/mcp.json`（容器内 `/root/workspace/.openx/mcp.json`）。 */
     private val projectFile: File
-        get() = File(File(Workspace.root(appContext), AICODE_DIR), CONFIG_FILE)
+        get() = File(File(Workspace.root(appContext), OPENX_DIR), CONFIG_FILE)
+
+    private var projectMigrated = false
+
+    /**
+     * 项目级配置从旧 `.aicode` 目录迁到 `.openx`（幂等，只尝试一次）。
+     *
+     * 旧版把项目级 mcp.json 存在 `workspace/.aicode/` 下，与 AI 配置目录改名后的
+     * `.openx` 不一致。首次访问项目级配置时把旧文件**复制**过去并保留原文件：
+     * 保留是为了出问题能回退，且旧版 App 降级后仍能读到自己那份。
+     *
+     * 只在目标不存在时迁移——目标已存在说明用户已在新路径上工作过，
+     * 用旧文件覆盖会把他的改动抹掉。
+     */
+    private fun ensureProjectMigrated() {
+        if (projectMigrated) return
+        projectMigrated = true
+        runCatching {
+            val target = projectFile
+            if (target.isFile) return@runCatching
+            val legacy = File(File(Workspace.root(appContext), LEGACY_AICODE_DIR), CONFIG_FILE)
+            if (!legacy.isFile) return@runCatching
+            target.parentFile?.mkdirs()
+            legacy.copyTo(target, overwrite = false)
+            FileLogger.i(TAG, "已迁移项目级 MCP 配置到 ${target.absolutePath}")
+        }.onFailure {
+            FileLogger.w(TAG, "迁移项目级 MCP 配置失败: ${it.message}", it)
+        }
+    }
+
+    /** 所有项目级读写的唯一入口：先保证迁移跑过，再给出路径。 */
+    private fun projectFileEnsured(): File {
+        ensureProjectMigrated()
+        return projectFile
+    }
 
     private val legacySp = appContext.getSharedPreferences(LEGACY_SP_NAME, Context.MODE_PRIVATE)
 
@@ -188,7 +223,7 @@ class McpServerStore(context: Context) {
         }
     }
 
-    // ── mcp.json 读写（aicode 同款格式） ──
+    // ── mcp.json 读写 ──
 
     /** 全局服务 = 用户配置 + 内置预设（未覆盖名字时）+ 描述补齐。 */
     private fun loadGlobal(): List<McpServerConfig> {
@@ -199,7 +234,7 @@ class McpServerStore(context: Context) {
     }
 
     /** 项目级服务（含描述补齐，便于管理页展示）。 */
-    private fun loadProject(): List<McpServerConfig> = backfillDescription(readFile(projectFile))
+    private fun loadProject(): List<McpServerConfig> = backfillDescription(readFile(projectFileEnsured()))
 
     /** 历史数据（新增 description 字段之前配置的）按名字补齐已知介绍，
      *  否则老用户看到的所有 Server 都没有功能说明。 */
@@ -212,7 +247,7 @@ class McpServerStore(context: Context) {
 
     private fun fileFor(scope: McpScope): File = when (scope) {
         McpScope.GLOBAL -> globalFile
-        McpScope.PROJECT -> projectFile
+        McpScope.PROJECT -> projectFileEnsured()
     }
 
     private fun readFile(file: File): List<McpServerConfig> {

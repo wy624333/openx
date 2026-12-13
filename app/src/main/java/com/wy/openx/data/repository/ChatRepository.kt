@@ -374,9 +374,15 @@ class ChatRepository {
         return if (suspectedSize) LARGE_BODY_MAX_RETRIES else MAX_RETRIES
     }
 
-    private fun isRetryable(e: Exception): Boolean {
+    /**
+     * 该异常是否值得重试。
+     *
+     * 判定错一次就会把可恢复的连接失效升级成用户可见的「工具链中断」，
+     * 所以拆到顶层函数 [isRetryableThrowable] 以便单测锁住。
+     */
+    internal fun isRetryable(e: Exception): Boolean {
         if (e is StreamApiException) return e.code !in NON_RETRYABLE_STREAM_CODES
-        if (e is IOException) return true
+        if (isRetryableThrowable(e)) return true
         val msg = e.message ?: return false
         val code = Regex("HTTP (\\d+)").find(msg)?.groupValues?.get(1)?.toIntOrNull()
         return code == 429 || (code != null && code in 500..599)
@@ -2850,4 +2856,29 @@ class ChatRepository {
         return head + meta + tail
     }
 
+}
+
+/**
+ * 异常链里是否存在 [IOException]（网络层故障）。
+ *
+ * ## 为什么不能只看外层类型
+ * Gson 会把写 socket 时的 IO 故障包成 `JsonIOException`——它继承 **RuntimeException**
+ * 而不是 IOException（实测 `instanceof IOException == false`）。而这条 message 里又
+ * 没有 HTTP 状态码，于是「是不是 IOException」「有没有 429/5xx」两条判断同时落空，
+ * 一次本可自愈的连接失效被判成不可重试。
+ *
+ * 后果是用户可见的：请求体写入阶段碰到 Broken pipe（客户端复用了服务端已关闭的
+ * keep-alive 连接）时，不重试直接进上层兜底，在正文里写上
+ * 「[工具链中断：后续请求出错 ... Broken pipe]」。
+ * 真机日志：POST 后 28ms 抛 `JsonIOException: SocketException: Broken pipe`，
+ * 紧接着重发一次就成功（耗时 2 分 35 秒拿到完整回复）——说明只要重试就能恢复。
+ *
+ * OkHttp 自己的 `RetryAndFollowUpInterceptor` 同样只接 IOException，所以
+ * `JsonRequestBody.writeTo` 里也把这层包装解开了（否则底层重试也失效）。
+ */
+internal fun isRetryableThrowable(e: Throwable): Boolean {
+    for (t in generateSequence(e) { it.cause }) {
+        if (t is IOException) return true
+    }
+    return false
 }

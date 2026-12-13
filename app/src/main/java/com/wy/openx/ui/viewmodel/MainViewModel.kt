@@ -147,6 +147,42 @@ internal const val COMPACTION_MARKER = "[上下文已压缩]"
  * 按**下标**而非 id 判定：会话里存在未落库消息（id 可能重复或为 0），
  * id 级去重会把不相干的消息误当压缩产物提上来。
  */
+/**
+ * 修正折叠边界，避免把工具结果切成孤立的半条。
+ *
+ * ## 真正需要躲的是什么
+ * 旧格式把一次工具调用存成**两条**消息：`assistant(tool_calls)` 与 `system(result)`。
+ * 若 boundary 落在两者之间，result 会失去配对的 tool_calls → 上游 400。
+ * 所以只需跳过「孤立的旧格式 result」（toolName 为空但有 toolResult）。
+ *
+ * ## 为什么不能跳过所有工具消息
+ * 当前格式是**单条就地更新**：一条消息同时含 toolName 与 toolResult。
+ * 这种消息被折叠或被保留都是完整的——拆协议时它自己就展开成
+ * `assistant(tool_calls) + tool(result)`，配对不缺。
+ * 而早先的写法 `while (msgs[b].toolName != null) b++` 会把 boundary 一路推到末尾，
+ * 而工具循环内压缩的保留尾恰好经常全是刚执行完的工具消息，于是：
+ * - 推到底 → 整次压缩被放弃，卡片不显示；
+ * - 再改成向前回退到真实用户消息 → 长工具链里一退退到 17，
+ *   只折叠 17 条、压缩后仍有 70K，很快又达阀值再次压缩。
+ * 真机日志：`就地压缩落库: 边界=152/169` → `事后: boundary=17 | 压缩17条
+ * 保留152条(≈53704tok) 预估合计≈70378tok`。
+ *
+ * 所以边界**尽量靠后**：只跳旧格式孤立 result，新格式工具消息原样接受。
+ *
+ * @return 修正后的边界；无法给出合法边界时返回 -1
+ */
+internal fun alignCompactionBoundary(
+    msgs: List<com.wy.openx.data.model.ChatMessageModel>,
+    raw: Int
+): Int {
+    if (raw <= 0 || raw >= msgs.size) return -1
+    var b = raw
+    // 只跳孤立的旧格式 tool 结果（toolName 为空、有 toolResult）：
+    // 它们失去配对的 assistant(tool_calls) 会被上游拒。
+    while (b < msgs.size && msgs[b].toolName == null && msgs[b].toolResult != null) b++
+    return if (b < msgs.size) b else -1
+}
+
 internal fun hoistCompactionArtifacts(list: List<com.wy.openx.data.model.ChatMessageModel>): List<com.wy.openx.data.model.ChatMessageModel> {
     val idx = list.indices.filter { list[it].content == COMPACTION_MARKER }
     if (idx.isEmpty()) return list
@@ -655,15 +691,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * `forcedProvider ?: AppContextHolder.currentProvider`，顺带绕开了那个全局单槽在并发下被
      * 别的会话覆盖的问题。
      */
-    private fun effectiveProviderFor(conversationId: Long): com.wy.openx.data.model.AIProviderConfig? {
-        // 会话级模式（modelGlobalMode=false）才用会话 override；全局模式返回 null 令调用点回落全局
-        if (_uiState.settings.modelGlobalMode) return null
-        val s = slots[conversationId] ?: return null
-        val pid = s.providerIdOverride?.takeIf { it.isNotBlank() } ?: return null
-        val p = providers.firstOrNull { it.id == pid } ?: return null
-        val m = s.modelOverride?.takeIf { it.isNotBlank() }
-        return if (m != null && m != p.effectiveModel) p.copy(selectedModel = m) else p
-    }
+    private fun effectiveProviderFor(conversationId: Long): com.wy.openx.data.model.AIProviderConfig? =
+        resolveConversationProvider(
+            modelGlobalMode = _uiState.settings.modelGlobalMode,
+            providerIdOverride = slots[conversationId]?.providerIdOverride,
+            modelOverride = slots[conversationId]?.modelOverride,
+            providers = providers
+        )
 
     /**
      * 本轮请求实际下发的设置：全局设置 + 本会话的两个覆盖档。
@@ -2380,11 +2414,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             val mimeType = appContext.contentResolver.getType(uri) ?: ""
-            val isImage = mimeType.startsWith("image/")
             // 取真实文件名：调用方传的名字为空或占位（如「图片」）时，从 contentResolver 查 DISPLAY_NAME
             val displayName = withContext(Dispatchers.IO) {
                 resolveDisplayName(uri, name, mimeType)
             }
+            val isImage = isImageAttachment(mimeType, displayName)
             // 先占位显示，内容和落盘异步完成。
             // 用 filterNot + 追加而不是直接追加：协程里取 MIME / 查文件名 / 读预览都是挂起点，
             // 连续两次选同一张图时两个协程都能绕过入口的去重检查，留下两条同 URI 的附件；
@@ -2467,6 +2501,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return "upload_${System.currentTimeMillis()}.$ext"
     }
 
+    /**
+     * 附件是否为图片。
+     *
+     * 不能只看 MIME：从文件管理器/下载器/第三方 App 分享过来的 `content://` URI 经常
+     * 让 `contentResolver.getType()` 返回 null，此时图片会被当成普通文件按文本读，
+     * 预览里就是一屏 JPEG 二进制乱码。MIME 缺失时用文件名扩展名兜底。
+     */
+    private fun isImageAttachment(mimeType: String, fileName: String): Boolean {
+        if (mimeType.startsWith("image/")) return true
+        if (mimeType.isNotBlank()) return false
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        return ext in IMAGE_EXTENSIONS
+    }
+
     private fun sanitizeUploadName(name: String, mimeType: String, isImage: Boolean): String {
         val cleaned = name.map { ch -> if (ch.code < 32 || ch in "\\/:*?\"<>|") '_' else ch }
             .joinToString("").trim().trim('.')
@@ -2540,7 +2588,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val isDirectory = hostFile.isDirectory
             val mimeType = if (isDirectory) "" else appContext.contentResolver.getType(uri).orEmpty()
-            val isImage = mimeType.startsWith("image/")
+            val isImage = isImageAttachment(mimeType, name)
             // 目录不读预览（没有“内容”这回事）；图片读成文本只是一团乱码。
             val textPreview = if (isDirectory || isImage) {
                 ""
@@ -3060,14 +3108,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val images = currentAttachments.filter { it.isImage }
             val imageBase64: List<String> = if (images.isNotEmpty()) {
-                withContext(Dispatchers.IO) {
-                    images.mapNotNull { attachment ->
+                val encoded = withContext(Dispatchers.IO) {
+                    images.map { attachment ->
                         // 优先本地副本（file:// 单次可靠），本地尚未落盘时退回原始 content URI
                         val local = attachment.localPath.takeIf { it.isNotBlank() && java.io.File(it).isFile }
                         val src = if (local != null) Uri.fromFile(java.io.File(local)) else attachment.uri
-                        encodeImageToDataUrl(src)
+                        attachment to encodeImageToDataUrl(src)
                     }
                 }
+                val failed = encoded.filter { it.second == null }.map { it.first }
+                if (failed.isNotEmpty()) {
+                    // 解码失败的图不能默默丢掉：气泡上附件照常显示，用户会以为模型看到了图，
+                    // 实际请求里只有文字，表现为「答非所问」而找不到原因。
+                    FileLogger.w("Attachment", "${failed.size} 张图片编码失败: ${failed.joinToString(", ") { it.fileName }}")
+                    showToast("${failed.size} 张图片读取失败，本次未发送（可改用图片链接）")
+                }
+                encoded.mapNotNull { it.second }
             } else emptyList()
             // 图片不写占位文字：多模态请求已按 image_url parts 单独传图，气泡下方渲染 
             val finalUserText = resolved + fileSuffix
@@ -3433,8 +3489,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     mi++
                                     continue
                                 }
-                                val textContent = msg.content.takeIf { it.isNotBlank() }
-                                add(ChatMessageDto(role = msg.role.name.lowercase(), content = textContent?.let { JsonPrimitive(it) }, srcMsgId = msg.id))
+                                // 正文为空白时也必须带上 content：旧写法传 Kotlin null，
+                                // Gson 会把整个字段丢掉，严格校验的上游直接 400
+                                //（messages[N]: missing field content）。发空串对所有 role 都合法。
+                                add(ChatMessageDto(role = msg.role.name.lowercase(), content = JsonPrimitive(msg.content), srcMsgId = msg.id))
                             }
                             mi++
                         }
@@ -7597,29 +7655,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     } catch (_: Exception) { 0f }
 
-    /** 把图片 URI 解码 → EXIF 摆正 → 缩放（最长边 1920）→ 压成 JPEG data URL，供多模态接口使用。 */
+    /**
+     * 把图片 URI 解码 → EXIF 摆正 → 缩放（最长边 1920）→ 压成 JPEG data URL，供多模态接口使用。
+     *
+     * 解码失败（含内存不足）返回 null，由调用方提示用户——不能默默丢掉：
+     * 用户会以为图已发出，实际模型只收到文字。
+     */
     private fun encodeImageToDataUrl(uri: Uri): String? {
         return try {
-            val bitmap = appContext.contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it) }
-                ?: return null
+            // 两段式解码：先只读尺寸，再按 inSampleSize 采样解码。
+            // 直接 decodeStream 会把整张原图铺进内存：4000×3000 的照片按 ARGB_8888 约 48MB，
+            // 再叠一份旋转副本就逼近 100MB，手机上会抛 OutOfMemoryError。而 OOM 属 Error
+            // 不属 Exception，旧写法的 catch(Exception) 捕不到，会直接把整轮请求带崩
+            //（用户看到的就是「加图就连接失败」）。
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            appContext.contentResolver.openInputStream(uri)?.use {
+                android.graphics.BitmapFactory.decodeStream(it, null, bounds)
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            val maxDim = 1920
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxDim) sample *= 2
+
+            val decoded = appContext.contentResolver.openInputStream(uri)?.use {
+                android.graphics.BitmapFactory.decodeStream(
+                    it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+                )
+            } ?: return null
+
             val rotation = appContext.contentResolver.openInputStream(uri)?.use { exifAngle(it) } ?: 0f
             val oriented = if (rotation != 0f) {
                 val m = android.graphics.Matrix().apply { postRotate(rotation) }
-                android.graphics.Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, m, true)
-            } else bitmap
-            val maxDim = 1920
+                android.graphics.Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true)
+            } else decoded
+
             val (w, h) = oriented.width to oriented.height
             val scaled = if (maxOf(w, h) > maxDim) {
                 val scale = maxDim.toFloat() / maxOf(w, h)
-                android.graphics.Bitmap.createScaledBitmap(oriented, (w * scale).toInt(), (h * scale).toInt(), true)
+                android.graphics.Bitmap.createScaledBitmap(
+                    oriented, (w * scale).toInt().coerceAtLeast(1), (h * scale).toInt().coerceAtLeast(1), true
+                )
             } else oriented
+
             val baos = java.io.ByteArrayOutputStream()
             scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, baos)
             if (scaled !== oriented) scaled.recycle()
-            if (oriented !== bitmap) oriented.recycle()
-            bitmap.recycle()
+            if (oriented !== decoded) oriented.recycle()
+            decoded.recycle()
             "data:image/jpeg;base64," + android.util.Base64.encodeToString(baos.toByteArray(), android.util.Base64.NO_WRAP)
         } catch (_: Exception) {
+            null
+        } catch (_: OutOfMemoryError) {
             null
         }
     }
@@ -7936,11 +8023,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
+     * 某会话生效的提供商：会话级模型模式下取该会话自己的选定，否则回落全局。
+     *
+     * 圆环弹窗/窗口解析都必须用它而不是 [activeProvider]——
+     * 后者永远返回全局当前选中的提供商，与「当前在看哪个会话」无关。
+     */
+    private fun providerForDisplay(conversationId: Long): com.wy.openx.data.model.AIProviderConfig? =
+        effectiveProviderFor(conversationId) ?: activeProvider()
+
+    /**
      * 当前激活提供商 + 当前模型的元数据（自定义优先，其次内置/拉取）。
      * 供圆环长按弹窗回填窗口值——数据源与设置页模型编辑子页完全一致。
+     *
+     * @param conversationId 取哪个会话的模型；不传则用当前前台会话。
+     *   必须带会话：旧实现用全局 [activeProvider]，导致「在 A 会话选模型后
+     *   切到 B 会话，长按圆环弹出的却是 A 的模型」。
      */
-    fun currentModelMetadata(): com.wy.openx.data.model.ModelMetadata? {
-        val provider = activeProvider() ?: return null
+    fun currentModelMetadata(
+        conversationId: Long = uiState.currentConversationId
+    ): com.wy.openx.data.model.ModelMetadata? {
+        val provider = providerForDisplay(conversationId) ?: return null
         val model = provider.effectiveModel.ifBlank { return null }
         return com.wy.openx.data.model.mergeModelMetadata(
             model,
@@ -7949,8 +8051,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    /** 当前模型的显示名（供圆环弹窗标题）。 */
-    fun currentModelName(): String = activeProvider()?.effectiveModel.orEmpty()
+    /** 当前模型的显示名（供圆环弹窗标题）。
+     *
+     * @param conversationId 取哪个会话的模型；不传则用当前前台会话。
+     */
+    fun currentModelName(conversationId: Long = uiState.currentConversationId): String =
+        providerForDisplay(conversationId)?.effectiveModel.orEmpty()
 
     /**
      * 保存当前激活提供商 + 当前模型的窗口配置（圆环长按弹窗）。
@@ -7959,7 +8065,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 圆环/自动压缩读取时也以它为准，所以这里存了立即生效，不再像旧的 ApiPreset 那样写了个「用不上」的地方。
      */
     fun updateCurrentModelMeta(contextTokens: Long?, outputTokens: Long?) {
-        val provider = activeProvider() ?: run {
+        val conversationId = uiState.currentConversationId
+        val provider = providerForDisplay(conversationId) ?: run {
             showToast("当前没有可用的提供商")
             return
         }
@@ -7983,7 +8090,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 自动获取当前模型的上下文窗口（models.dev），通过 [onResult] 回填 (输入, 输出)。 */
     fun autoFetchCurrentModelMeta(onResult: (Long?, Long?) -> Unit) {
-        val provider = activeProvider()
+        val provider = providerForDisplay(uiState.currentConversationId)
         val model = provider?.effectiveModel.orEmpty()
         if (provider == null || model.isBlank()) {
             onResult(null, null)
@@ -8104,13 +8211,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             history
         }
     }
-
-    /**
-     * 解析上下文窗口（token）：优先「当前提供商 + 当前模型」的元数据（自定义 > 内置/拉取），
-     * 其次旧的 ApiPreset 配置，最后回退 settings。
-     */
-    private fun contextWindowTokens(settings: AppSettings): Int =
-        windowFrom(currentModelMetadata(), settings)
 
     /**
      * 【P4-1】某会话生效的上下文窗口。
@@ -8464,13 +8564,19 @@ fun effortOptionsFor(conversationId: Long): List<String>? =
         }
         // 复用外部边界时同样要收尾到「完整工具组之后」：就地压缩给的边界是尾部首条消息的
         // tool_call_id，若恰好落在某个工具组中间，折叠后剩下的工具结果会失去配对的
-        // assistant(tool_calls) → 下一轮请求被 API 判 400。故与 compactionBoundary 走同样的收尾。
+        // assistant(tool_calls) → 下一轮请求被 API 判 400。
         if (precomputedBoundary != null) {
-            while (boundary < msgs.size && msgs[boundary].toolName != null) boundary++
-            if (boundary >= msgs.size) {
-                android.util.Log.w(TAG, "压缩跳过：预计算边界越界")
+            val aligned = alignCompactionBoundary(msgs, boundary)
+            if (aligned < 0) {
+                // 必须写日志文件（此前是 android.util.Log.w，只进 logcat）：
+                // 「压缩没落库」在日志里不可见时，只能看到上下文反复涨回去、卡片不出现，无从定位。
+                AppLogStore.info(
+                    "压缩诊断",
+                    "压缩跳过：预计算边界无法对齐 boundary=$boundary size=${msgs.size}"
+                )
                 return false
             }
+            boundary = aligned
         }
         val compressList = msgs.take(boundary)
         val recentList = msgs.drop(boundary)
@@ -9588,3 +9694,33 @@ data class PresetTestState(
     val latencyMs: Long? = null,
     val message: String? = null
 )
+
+/**
+ * 解析某会话生效的提供商：会话级模型模式下取该会话自己的选定，全局模式/未选定时返回 null
+ * （由调用方回落全局 [MainViewModel.activeProvider]）。
+ *
+ * ## 为什么单独拎出来
+ * 这个判定决定了「当前会话到底用哪个模型」。它错一次就会出现用户报的那个 bug：
+ * 在 A 会话选了模型、切到 B 会话，长按上下文圆环弹出的「模型设置」显示的还是 A 的模型
+ * ——因为弹窗取模型时用的是全局 `activeProvider()`，与「当前在看哪个会话」无关。
+ *
+ * ## 为什么返回整个配置而不是只改 model
+ * 提供商带着 baseUrl / apiKey / 端点开关 / 缓存键策略 / UA，只换模型名会得到
+ * 「模型是 B 家、地址和 Key 是 A 家」这种发不出去的组合。
+ *
+ * @param modelGlobalMode true = 全局模型模式，所有会话共用一个模型，此时不理会会话 override
+ * @param providerIdOverride 会话持久化的提供商 id（conversations.providerId）
+ * @param modelOverride 会话持久化的模型名（conversations.model）；空 = 跟随该提供商的当前选中
+ */
+internal fun resolveConversationProvider(
+    modelGlobalMode: Boolean,
+    providerIdOverride: String?,
+    modelOverride: String?,
+    providers: List<com.wy.openx.data.model.AIProviderConfig>
+): com.wy.openx.data.model.AIProviderConfig? {
+    if (modelGlobalMode) return null
+    val pid = providerIdOverride?.takeIf { it.isNotBlank() } ?: return null
+    val p = providers.firstOrNull { it.id == pid } ?: return null
+    val m = modelOverride?.takeIf { it.isNotBlank() }
+    return if (m != null && m != p.effectiveModel) p.copy(selectedModel = m) else p
+}

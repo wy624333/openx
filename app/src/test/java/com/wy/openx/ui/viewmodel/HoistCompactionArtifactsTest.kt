@@ -6,7 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 /**
- * 请求侧顺序：压缩产物必须提到历史**最前**（对齐 AiCode-RC2 `orderHistoryEntities`）。
+ * 请求侧顺序：压缩产物必须提到历史**最前**（`orderHistoryEntities`）。
  *
  * ## 为什么展示与请求是两套顺序
  *
@@ -14,7 +14,7 @@ import org.junit.Test
  * 「触发压缩的那个工具」。但模型必须**先读摘要、再读保留历史**——摘要描述的是保留尾
  * **之前**发生的事，留在末尾会被当成最后一条发言。
  *
- * AiCode 就是这么分的：`nextTimestamp()` 决定展示顺序（末尾），
+ * `nextTimestamp()` 决定展示顺序（末尾），
  * `orderHistoryEntities` 决定请求顺序（compaction 在前）。
  */
 class HoistCompactionArtifactsTest {

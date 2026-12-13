@@ -39,18 +39,27 @@ object XmlToolCallParser {
     private const val DSML_BARS = "｜｜DSML｜｜"
 
     /** 任一工具调用起始标记（用于「流式展示时抑制 XML 文本」的检测）。 */
-    private val MARKERS = listOf("<tool_calls>", "<invoke ", "<invoke>", "<tool_call>", "<$DSML_BARS")
+    private val MARKERS = listOf(
+        "<tool_calls>", "<invoke ", "<invoke>", "<tool_call>", "<$DSML_BARS",
+        // `<function=NAME>`：部分本地/小模型（如 qwen4-35b-a3b）把调用写成等号直连形式，
+        // 没有 `<tool_calls>` 外壳时也必须能识别到，否则整段 XML 会刷进气泡。
+        "<function=", "<parameter="
+    )
 
+    // 每个标签支持两种写法：属性式 `<invoke name="x">` 与等号直连式 `<function=x>`。
+    // 等号直连式是本地小模型（qwen4-35b-a3b 等）的常见输出，此前不认 → 工具不执行、
+    // 整段 XML 漏进正文（用户看到的 `<function=browser>` / `<parameter=action>`）。
+    // 两种写法合在同一正则里，用 groupValues[1]（属性）或 [2]（等号）取名字，[3] 为内容。
     private val INVOKE_REGEX = Regex(
-        """<invoke\b[^>]*\bname\s*=\s*["']?([^"'>\s]+)["']?[^>]*>(.*?)</invoke>""",
+        """<invoke(?:\s+name\s*=\s*["']?([^"'>\s]+)["']?|=([^"'>\s]+))[^>]*>(.*?)</invoke>""",
         setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
     )
     private val FUNC_REGEX = Regex(
-        """<function\b[^>]*\bname\s*=\s*["']?([^"'>\s]+)["']?[^>]*>(.*?)</function>""",
+        """<function(?:\s+name\s*=\s*["']?([^"'>\s]+)["']?|=([^"'>\s]+))[^>]*>(.*?)</function>""",
         setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
     )
     private val PARAM_REGEX = Regex(
-        """<parameter\b[^>]*\bname\s*=\s*["']?([^"'>\s]+)["']?[^>]*>(.*?)</parameter>""",
+        """<parameter(?:\s+name\s*=\s*["']?([^"'>\s]+)["']?|=([^"'>\s]+))[^>]*>(.*?)</parameter>""",
         setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
     )
 
@@ -95,14 +104,15 @@ object XmlToolCallParser {
 
     private fun collect(text: String, regex: Regex, out: MutableList<ParsedCall>) {
         for (m in regex.findAll(text)) {
-            val name = m.groupValues[1].trim().removePrefix("functions.")
+            // groupValues[1]=属性式 name，[2]=等号直连式，[3]=标签体
+            val name = (m.groupValues[1].ifBlank { m.groupValues[2] }).trim().removePrefix("functions.")
             if (name.isBlank()) continue
-            val body = m.groupValues[2]
+            val body = m.groupValues[3]
             val args = JsonObject()
             for (p in PARAM_REGEX.findAll(body)) {
-                val key = p.groupValues[1].trim()
+                val key = (p.groupValues[1].ifBlank { p.groupValues[2] }).trim()
                 if (key.isBlank()) continue
-                args.add(key, inferValue(p.groupValues[2]))
+                args.add(key, inferValue(p.groupValues[3]))
             }
             out.add(ParsedCall(name, gson.toJson(args), m.range.first, m.range.last + 1))
         }

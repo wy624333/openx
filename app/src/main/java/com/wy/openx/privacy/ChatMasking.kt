@@ -19,7 +19,7 @@ import com.wy.openx.data.remote.ChatMessageDto
 fun List<ChatMessageDto>.maskedForOutbound(masker: OutboundMasker): List<ChatMessageDto> =
     map { dto ->
         dto.copy(
-            content = dto.content?.let { maskElement(it, masker::mask) },
+            content = maskElement(dto.content, masker::mask),
             reasoningContent = dto.reasoningContent?.let(masker::mask),
             toolCalls = dto.toolCalls?.map { call ->
                 call.copy(function = call.function.copy(arguments = masker.mask(call.function.arguments)))

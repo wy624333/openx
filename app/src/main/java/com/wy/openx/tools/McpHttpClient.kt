@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * MCP Streamable HTTP 传输客户端（aicode-main 同款方案，Gson + okhttp 实现）。
+ * MCP Streamable HTTP 传输客户端（Gson + okhttp 实现）。
  *
  * 单端点 POST JSON-RPC：server 可返回 `application/json` 直接响应，或
  * `text/event-stream`（SSE，读取首条 `data:` 消息即完整 JSON）。`initialize`

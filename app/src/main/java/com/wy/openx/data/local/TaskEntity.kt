@@ -9,7 +9,7 @@ import com.wy.openx.data.model.TaskStatus
  *
  * ## 为什么要落库
  * 原先任务只存在会话槽位（内存），**进程重启即清空**——用户排队/中断后重开 app，
- * 之前列好的计划全没了。参考实现（AiCode 1.12.0-rc1）用 Room 的 `todo_items` 表持久化，
+ * 之前列好的计划全没了。用 Room 的 `todo_items` 表持久化，
  * 这里对齐。
  *
  * ## 与 `TaskItem` 的关系

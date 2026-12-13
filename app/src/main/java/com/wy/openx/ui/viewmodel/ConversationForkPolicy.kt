@@ -46,7 +46,7 @@ internal object ConversationForkPolicy {
 
     /**
      * 截齐尾部不完整的轮次：末尾是工具结果，或带 toolCall 的助手消息时逐条丢弃。
-     * 与 AiCode 的 `trimIncompleteTurnTail` 同口径，只是 OpenX 的工具结果用 SYSTEM 行表示。
+     * 注意 OpenX 的工具结果用 SYSTEM 行表示，与普通助手消息不同。
      */
     private fun trimIncompleteTurnTail(messages: List<ChatMessageModel>): List<ChatMessageModel> {
         var end = messages.size

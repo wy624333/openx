@@ -32,6 +32,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -700,7 +702,7 @@ fun AgentConsoleScreen(
     // 右侧轮次导航条的锚点：只拿**用户消息**当一轮的起点（AI 的工具调用/思考不构成一轮）。
     //
     // OpenX 一次性加载会话全部消息（无分页），所以直接从 displayGroups 算出即可，
-    // 不需要像 AiCode 那样再加一条轻量投影查询。
+    // 不需要再加一条轻量投影查询。
     // 压缩锚点与旧摘要行同样是 USER 角色，但它们不是用户发出的内容，排除。
     val turnMarkers = remember(displayGroups) {
         displayGroups.mapIndexedNotNull { index, g ->
@@ -731,8 +733,12 @@ fun AgentConsoleScreen(
             idx
         }
     }
-    // 检查最后一项底部是否真的靠近视口底部，
+    // 检查最后一项底部是否真的贴近视口底部，
     // 避免用户在超长 thinking 区域（最后一项中部）被误判为"在底部"而触发强制跟随。
+    //
+    // 容差 80px → 4px：80px 意味着「差 80px 就算贴住」，收尾逻辑据此判定贴上了就退出，
+    // 用户看到的就是最后两三行没露出来。4px 只是浮点取整的量级。
+    // 副作用：isAtBottom 同时被滚动监听用来解锁 userPulledUp（那里改用 canScrollForward，不受影响）。
     val isAtBottom by remember {
         derivedStateOf {
             val info = listState.layoutInfo
@@ -741,11 +747,33 @@ fun AgentConsoleScreen(
             if (!listState.canScrollForward) return@derivedStateOf true
             val lastIndex = info.totalItemsCount - 1
             lastVisible.index >= lastIndex &&
-                (lastVisible.offset + lastVisible.size) <= info.viewportEndOffset + 80
+                (lastVisible.offset + lastVisible.size) <= info.viewportEndOffset + 4
         }
     }
     // LazyColumn 里的真实最后一项下标。
     fun lastContentIndex(): Int = displayGroups.size - 1
+    // 「快速到底」按钮可见性：用户上翻（userPulledUp）**且**距底部超过屏幕高度 30% 才显示。
+    // 不用 isAtBottom 做时间防抖——它在流式贴底期间高频 true/false 抖动（内容每 ~150ms 增长、
+    // 程序每 ~80ms 校准），任何有限防抖都可能被一次较长的抖动脉冲击穿、按钮一闪一隐。
+    // userPulledUp 只在真实上翻手势时置 true（程序贴底 programmaticScroll 不改它），天然不抖；
+    // 再叠距离阈值，避免「刚上翻一点点就急着弹按钮」，翻过约 30% 屏高才出现。
+    val jumpButtonVisible by remember {
+        derivedStateOf {
+            if (!scrollState.userPulledUp) return@derivedStateOf false
+            if (!listState.canScrollForward) return@derivedStateOf false   // 已贴底，无后向余量
+            val info = listState.layoutInfo
+            if (info.totalItemsCount == 0) return@derivedStateOf false
+            val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf false
+            val lastIndex = info.totalItemsCount - 1
+            // 最后一条已完全滚出视口底部 → 距底部至少一条消息高，直接显示。
+            if (lastVisible.index < lastIndex) return@derivedStateOf true
+            // 最后一条仍在视口内：往上翻时它被推到视口下方，「其底部超出内容区底部的量」
+            // = 距真正底部的滚动距离（基准 viewportEndOffset，与 isAtBottom 同坐标系）；
+            // 超过 30% 可视高才显示（避免刚上翻一点就弹）。可视高 = end - start。
+            val viewportH = info.viewportEndOffset - info.viewportStartOffset
+            (lastVisible.offset + lastVisible.size - info.viewportEndOffset) > viewportH * 0.3f
+        }
+    }
     // 用户向上翻看过历史后将锁定自动跟随（scrollState.userPulledUp），直到用户自己回到底部
     // 或切换会话（防止工具调用追加消息时不断把用户拽回底部）；用首可见项变化 + 滚动进行中
     // 来区分用户手势与程序滚动。
@@ -876,15 +904,26 @@ fun AgentConsoleScreen(
                 continue
             }
             if (!uiState.isSending) {
-                // 停止后收尾：等布局稳定（最多 ~20 帧）再贴一次底
-                if (++settleFrames > 20) return@LaunchedEffect
+                // 停止后收尾：等布局稳定再贴底。
+                //
+                // 窗口给 120 帧（120Hz ≈ 1s）：回复结束后仍有一串异步高度变化——
+                // Markdown 二次解析、代码块/表格测量、任务面板自动折叠的动画。
+                // 旧值 20 帧（≈330ms）会在这些变化完成前就收工，
+                // 于是最后几行被后续长高的内容顶出视口（用户实测：回复完差两三行）。
+                //
+                // 不做「连续贴住即退出」的提前收工：isSending 刚变 false 的瞬间，
+                // 异步高度变化还没开始，isAtBottom 会连续几帧为 true，提前退出后
+                // 内容长高就没人校准了。改成跑满整个窗口、仅在不贴底时才滚动，
+                // 窗口内最后一次变化也能被抓到。
+                if (++settleFrames > 120) return@LaunchedEffect
                 val lastIndex = listState.layoutInfo.totalItemsCount - 1
                 if (lastIndex < 0) return@LaunchedEffect
-                programmaticScroll = true
-                listState.scrollToItem(lastIndex, Int.MAX_VALUE)
-                withFrameNanos { }
-                programmaticScroll = false
-                if (settleFrames > 3 && isAtBottom) return@LaunchedEffect
+                if (!isAtBottom) {
+                    programmaticScroll = true
+                    listState.scrollToItem(lastIndex, Int.MAX_VALUE)
+                    withFrameNanos { }
+                    programmaticScroll = false
+                }
                 continue
             }
             settleFrames = 0
@@ -1442,34 +1481,41 @@ ThinkingBlock(
                     }
                 }
                 }
-                // 快速到底按钮防抖：isAtBottom 在流式贴底校准期间会在 true/false 间逐帧抖动
-                //（内容每 ~150ms 长一截，校准每 ~80ms 才修正一次，两下交替 = 按钮每次校准都
-                // 闪一下，120Hz 平滑后尤其刺眼）。这里做「稳定 150ms 才翻转」：只有真离开底部
-                //（翻历史）按钮才出现；流式贴底造成的瞬态抖动被滤掉，按钮全程不闪。
-                var showJumpToLatest by remember { mutableStateOf(false) }
-                LaunchedEffect(isAtBottom) {
-                    if (isAtBottom) {
-                        showJumpToLatest = false
-                    } else {
-                        delay(150)
-                        if (!isAtBottom) showJumpToLatest = true
-                    }
-                }
-                if (showJumpToLatest && uiState.messages.isNotEmpty()) {
+                // 「快速到底」按钮：可见性由 jumpButtonVisible 驱动（用户上翻且距底部超 30% 屏高，
+                // 见其定义处注释）。流式期间上翻同样显示，且不受 isAtBottom 抖动影响。
+                //
+                // 动画分两层：
+                // · 弹出/收起用 fade + scale（1.0 ↔ 0.85），从右下角「长」出来而不是硬切；
+                // · 滚动期间跟输入框同一节奏淡到 0.4（见 ClaudeBottomBar 的 contentAlpha），
+                //   停止滚动淡回 1.0——就是用户说的「浅入深」观感。
+                //   只对用户手势滚动生效：程序化贴底也会短暂置起 isScrollInProgress，
+                //   不排除的话每条新消息到达都会让按钮一闪一闪地淡出。
+                val jumpButtonAlpha by animateFloatAsState(
+                    targetValue = if (listState.isScrollInProgress && !programmaticScroll) 0.4f else 1f,
+                    animationSpec = tween(200),
+                    label = "jump-to-bottom-alpha"
+                )
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = jumpButtonVisible && uiState.messages.isNotEmpty(),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        // 需求8：抬到悬浮输入框（zIndex 2f）之上，保证任何情况下都可见可点。
+                        .zIndex(3f)
+                        // 横屏输入框悬浮在右下角，按钮上移到它正上方——高度取实测值
+                        //（floatingInputHeightPx 会随附件行/任务面板/队列面板长高，不能写死）；
+                        // 竖屏输入框是流式末项、消息 Box 底边已贴着它，维持原 4dp。
+                        .padding(
+                            end = 8.dp,
+                            bottom = if (isLandscape)
+                                with(density) { floatingInputHeightPx.toDp() } + 4.dp
+                            else 4.dp
+                        )
+                        .graphicsLayer { alpha = jumpButtonAlpha },
+                    enter = fadeIn(tween(200)) + scaleIn(initialScale = 0.85f, animationSpec = tween(200)),
+                    exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.85f, animationSpec = tween(150))
+                ) {
                     Box(
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            // 需求8：抬到悬浮输入框（zIndex 2f）之上，保证任何情况下都可见可点。
-                            .zIndex(3f)
-                            // 横屏输入框悬浮在右下角，按钮上移到它正上方——高度取实测值
-                            //（floatingInputHeightPx 会随附件行/任务面板/队列面板长高，不能写死）；
-                            // 竖屏输入框是流式末项、消息 Box 底边已贴着它，维持原 4dp。
-                            .padding(
-                                end = 8.dp,
-                                bottom = if (isLandscape)
-                                    with(density) { floatingInputHeightPx.toDp() } + 4.dp
-                                else 4.dp
-                            )
                             .size(36.dp)
                             .clip(RoundedCornerShape(18.dp)).background(Accent.copy(alpha = 0.85f))
                             .clickable {
@@ -2391,7 +2437,7 @@ private fun ClaudeBottomBar(
     val canSend = prompt.isNotBlank() || attachments.isNotEmpty()
     val isProcessing = isSending && !canSend
 
-    // 消息列表滚动时输入框淡出（同 AiCode ChatInputBar：无真模糊，纯 alpha 渐变，
+    // 消息列表滚动时输入框淡出（无真模糊，纯 alpha 渐变，
     // 长列表阅读时降低底部干扰；横屏悬浮时叠在消息上方，淡出还能透出滚动内容）。
     val contentAlpha by animateFloatAsState(
         targetValue = if (isScrolling) 0.4f else 1f,
@@ -4298,13 +4344,15 @@ private fun rememberStreamingRenderText(text: String, active: Boolean, sessionKe
 private const val TYPEWRITER_MIN_RATE = 30f
 
 /** 常规显示速率上限（字符/秒）：滞后在 [TYPEWRITER_LAG_TARGET] 以内时的天花板。 */
-private const val TYPEWRITER_MAX_RATE = 220f
+private const val TYPEWRITER_MAX_RATE = 480f
 
 /** 滞后超标后的应急速率上限（字符/秒）：允许突破常规上限，把积压迅速吃掉。 */
 private const val TYPEWRITER_BURST_RATE = 1600f
 
-/** 显示速率 = 上游速率 × 该系数：略小于 1，保留「始终慢半拍」的滞后感。 */
-private const val TYPEWRITER_FOLLOW_RATIO = 0.95f
+/** 显示速率 = 上游速率 × 该系数。取 1.0 让显示与上游吐字同速、不再刻意慢半拍——
+ *  旧值 0.95 在正文这种中速到达场景下会稳定滞后、观感「拖」；思考因高速到达走 burst
+ *  不受此系数影响，故此前只有正文显慢。 */
+private const val TYPEWRITER_FOLLOW_RATIO = 1.0f
 
 /**
  * 允许的滞后（字符）：显示最多落在上游这么多字之后，超过它就不再受 [TYPEWRITER_MAX_RATE] 约束。
@@ -4315,7 +4363,7 @@ private const val TYPEWRITER_FOLLOW_RATIO = 0.95f
  * 取更宽的阈值让「跟随项」主导显示速率（显示≈上游速率×系数，从而逐帧连续流动、
  * 不出现「一批瞬间打完再静止等下一批」的顿挫），burst 只在严重积压时兜底。
  */
-private const val TYPEWRITER_LAG_TARGET = 40f
+private const val TYPEWRITER_LAG_TARGET = 60f
 
 /**
  * 追赶时间常数（秒）：滞后按该节奏收敛，越小追得越紧。

@@ -11,7 +11,7 @@ import org.junit.Test
  * ## 为什么需要这两条
  * 发给模型的历史里，assistant 正文可能内联 `<thinking>`。发请求前必须按**模型**决定
  * 剥不剥：DeepSeek 思考模式要求 assistant(tool_calls) 回传 reasoning，剥了会 400；
- * 其余模型剥掉以避免污染与多余 token（对齐参考项目 AiCode 1.12 的 OpenAIAdapter）。
+ * 其余模型剥掉以避免污染与多余 token。
  *
  * 这是「工具循环内投影」与「回合起点投影」共用的判据，判错会导致：
  *  - 该剥没剥 → 上下文虚高、部分模型 400；

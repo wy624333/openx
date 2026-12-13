@@ -41,8 +41,14 @@ class GitViewModel(application: Application) : AndroidViewModel(application) {
 
     private companion object {
         const val TAG = "GitViewModel"
-        const val MAX_DIFF_LINES = 2000
-        const val MAX_DIFF_LINE_LENGTH = 2000
+
+        /**
+         * 单行字符上限：只挡极端情况（minified JS 那种几十万字符的单行），正常代码不会碰到。
+         *
+         * **不做行数限制**：看代码没理由限制行数。diff 用 LazyColumn 懒加载渲染，
+         * 行数多只增加后续测量开销，不会一次性测量全部，截断只会让人看不到该看的代码。
+         */
+        const val MAX_DIFF_LINE_LENGTH = 100_000
     }
 
     /** diff 渲染数据。 */
@@ -326,9 +332,6 @@ class GitViewModel(application: Application) : AndroidViewModel(application) {
     private fun buildDiff(title: String, fileName: String, old: String, new: String, oldRef: String, newRef: String): DiffData {
         val oldLines = old.split('\n')
         val newLines = new.split('\n')
-        if (oldLines.size > MAX_DIFF_LINES || newLines.size > MAX_DIFF_LINES) {
-            return DiffData(title, fileName, emptyList(), oldRef, newRef, "文件行数过多（> $MAX_DIFF_LINES 行），已跳过 diff 计算")
-        }
         if (oldLines.any { it.length > MAX_DIFF_LINE_LENGTH } || newLines.any { it.length > MAX_DIFF_LINE_LENGTH }) {
             return DiffData(title, fileName, emptyList(), oldRef, newRef, "存在超长单行（> $MAX_DIFF_LINE_LENGTH 字符），已跳过 diff 渲染")
         }

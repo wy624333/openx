@@ -20,7 +20,7 @@ import java.util.Locale
  * - 项目技能（[SCOPE_PROJECT]）：存于 `skills/projects/<项目名>/` 子目录，按项目物理隔离，
  *   切到项目 A 只读到 A 的技能。项目名由调用方传入（通常是 `settings.currentProject`）。
  *
- * 兼容 aicode-main 的技能文件夹方案：容器内为 /root/.openx/skills，可由文件
+ * 技能以文件夹形式存放：容器内为 /root/.openx/skills，可由文件
  * 浏览查看/编辑、容器内 AI 直接读写。旧 SharedPreferences（agent_skills）数据
  * 在首次使用时自动迁移为 SKILL.md 文件。
  */

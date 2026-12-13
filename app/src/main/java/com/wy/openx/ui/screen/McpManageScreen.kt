@@ -459,7 +459,7 @@ private fun McpEditorDialog(
                         if (scope == McpScope.PROJECT) {
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "项目级配置存于 workspace/.aicode/mcp.json，可容器内 AI 读写、随数据备份走。",
+                                "项目级配置存于 workspace/.openx/mcp.json，可容器内 AI 读写、随数据备份走。",
                                 color = TextSecondary.copy(alpha = 0.6f), fontSize = 10.sp
                             )
                         }

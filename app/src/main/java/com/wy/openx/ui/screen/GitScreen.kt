@@ -620,7 +620,12 @@ private fun GitFileRow(
     ) {
         Text(f.statusCode, color = statusColor(f.statusCode), fontSize = 13.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
         Spacer(Modifier.width(10.dp))
-        Text(f.path, color = TextPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        // 路径可横向滑动看全：长路径被省略号截断后没法确认是哪个文件，
+        // 而「还原/暂存」这类操作点错文件代价不小。右侧两个按钮不参与滚动。
+        Text(
+            f.path, color = TextPrimary, fontSize = 13.sp, maxLines = 1, softWrap = false,
+            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState())
+        )
         IconButton(onClick = onRevert, enabled = !busy, modifier = Modifier.size(30.dp)) {
             Icon(Icons.Default.Undo, contentDescription = "还原", tint = TextSecondary, modifier = Modifier.size(17.dp))
         }
@@ -644,7 +649,10 @@ private fun GitUntrackedRow(path: String, busy: Boolean, onStage: () -> Unit, on
     ) {
         Text("??", color = TextSecondary, fontSize = 13.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
         Spacer(Modifier.width(10.dp))
-        Text(path, color = TextPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        Text(
+            path, color = TextPrimary, fontSize = 13.sp, maxLines = 1, softWrap = false,
+            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState())
+        )
         IconButton(onClick = onDelete, enabled = !busy, modifier = Modifier.size(30.dp)) {
             Icon(Icons.Default.Close, contentDescription = "删除", tint = Danger, modifier = Modifier.size(17.dp))
         }
@@ -1161,7 +1169,10 @@ private fun GitCommitDetailDialog(
                             Text(f.statusCode, color = statusColor(f.statusCode), fontSize = 12.sp,
                                 fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
                             Spacer(Modifier.width(10.dp))
-                            Text(f.path, color = TextPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                f.path, color = TextPrimary, fontSize = 13.sp, maxLines = 1, softWrap = false,
+                                modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState())
+                            )
                         }
                     }
                 }
