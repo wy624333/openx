@@ -79,3 +79,35 @@ fun splitPathAndLine(rawPath: String): Pair<String, Int> {
 
 private fun decodePath(s: String): String =
     runCatching { java.net.URLDecoder.decode(s, "UTF-8") }.getOrDefault(s)
+
+/** markdown 链接（`[文本](目标)`），用负向断言排除图片 `![alt](src)`。 */
+private val MD_LINK = Regex("""(?<!!)\[[^\]\n]*\]\(\s*([^)\s]+)\s*\)""")
+
+/** 围栏代码块：整段剔除，否则代码示例里的假链接也会长出预览按钮。 */
+private val FENCED_CODE = Regex("```[\\s\\S]*?```")
+
+/** 行内代码：同理剔除。 */
+private val INLINE_CODE = Regex("`[^`\n]*`")
+
+/**
+ * 正文里指向**可预览文件**的链接目标（已去行号、去重、保序）。
+ *
+ * 用于气泡底部的「预览」入口：点链接本身仍进编辑器（[asChatFilePath] 那条路不变），
+ * 这里只挑出“值得用 WebView 渲染一份”的目标，由调用方决定弹窗还是跳浏览器。
+ *
+ * 剔除代码块是必要的：`[x](a.html)` 写在 ``` 或 `` ` `` 里时，渲染出来是代码而非链接，
+ * 点击无反应；给它配个预览按钮只会让人莫名其妙。
+ */
+fun previewableFileLinks(text: String): List<String> {
+    if (!text.contains("](")) return emptyList()
+    val stripped = text.replace(FENCED_CODE, " ").replace(INLINE_CODE, " ")
+    val out = LinkedHashSet<String>()
+    for (m in MD_LINK.findAll(stripped)) {
+        val filePath = asChatFilePath(m.groupValues[1]) ?: continue
+        val (path, _) = splitPathAndLine(filePath)
+        if (path.isBlank()) continue
+        if (!com.wy.openx.browser.BrowserPreviewFormats.isPreviewable(path)) continue
+        out.add(path)
+    }
+    return out.toList()
+}

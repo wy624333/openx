@@ -84,6 +84,10 @@ interface ConversationDao {
     @Query("UPDATE conversations SET providerId = :providerId, model = :model WHERE id = :id")
     suspend fun updateModelOverride(id: Long, providerId: String?, model: String?)
 
+    /** 写本会话的快速模式开关（见 [ConversationEntity.fastMode]）。 */
+    @Query("UPDATE conversations SET fastMode = :enabled WHERE id = :id")
+    suspend fun updateFastMode(id: Long, enabled: Boolean)
+
     /**
      * 自动归档：把「未归档 且 最近活跃时间早于 cutoff」的会话批量标记为已归档，返回影响行数。
      *

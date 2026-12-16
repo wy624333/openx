@@ -29,6 +29,7 @@ import com.wy.openx.data.util.ChatUtils
 import com.wy.openx.container.FileLogger
 import com.wy.openx.data.model.ChatMessageModel
 import com.wy.openx.data.model.lastSettledOrNull
+import com.wy.openx.data.model.sortedForDisplay
 import com.wy.openx.service.FloatingOverlayController
 import com.wy.openx.service.OverlaySession
 import com.wy.openx.service.OverlaySessionState
@@ -678,6 +679,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // 双向同步会用 DB 里尚未更新的 false 把 slot 打回 → 标题被重复生成。
             // 该标志语义上只 false→true，单向合并天然安全。
             if (c.titleFinalized && !s.titleFinalized) s.titleFinalized = true
+            // 快速模式：双向同步（同 providerId/model）。翻转后落库是异步的，
+            // 中途若有其它 UPDATE 触发列表发射，会短暂把开关显示回旧值；
+            // 落库完成后的下一次发射即自行收敛，不会丢状态。
+            if (c.fastMode != s.fastMode) {
+                s.fastMode = c.fastMode
+                if (c.id == fg) foregroundChanged = true
+            }
         }
         return foregroundChanged
     }
@@ -706,7 +714,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun settingsFor(conversationId: Long): AppSettings {
         var s = _uiState.settings.copy(
             toolPermissionMode = effectivePermissionMode(conversationId),
-            reasoningEffort = effectiveReasoningEffort(conversationId)
+            reasoningEffort = effectiveReasoningEffort(conversationId),
+            fastMode = slotOf(conversationId).fastMode
         )
         // 【会话级模型】把本会话选定的提供商「整套」摊平进来（与 resolveActiveProvider 同口径）。
         // 不能只改 model：否则日志/记账/回退路径里的 baseUrl、Key 仍是全局那家，
@@ -920,6 +929,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (c != null) {
                     it.providerIdOverride = c.providerId
                     it.modelOverride = c.model
+                    // 快速模式同理：真源在 Room，建槽即灌，否则重启后开关会静默回到关闭。
+                    it.fastMode = c.fastMode
                     // 标题定稿标志同样建槽即灌：否则重启后槽位默认 false，
                     // 在已有会话里发一条消息就会重新生成标题并覆盖旧标题。
                     it.titleFinalized = c.titleFinalized
@@ -2178,7 +2189,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val memIds = mem.mapTo(HashSet(db.size)) { it.id }
         return (mem + db.filterNot { it.id in memIds })
             .distinctBy { it.id }
-            .sortedWith(compareBy({ if (it.seq == 0L) Long.MAX_VALUE else it.seq }, { it.id }))
+            .sortedForDisplay()
+    }
+
+    /**
+     * 本轮结束前把**仍在排队**的用户消息的显示序推到会话末尾，并同步写内存。
+     *
+     * 排队消息入队即落库，拿到比本轮 assistant 回复更小的 `seq`；本轮收尾若不做这一步，
+     * Room 整表回流（按 seq）会把它顶到回复**上方**。等它随后被消费出队变可见时，
+     * 就会停在错误位置。必须在 `isSending=false` 之前跑：让之后任何一次回流都读到
+     * 已经修正过的 seq。返回的新 seq **直接写回内存**（不依赖 Room 回流，回流会因
+     * `distinctUntilChanged` 被吞掉）。
+     */
+    private suspend fun deferQueuedMessagesToEnd(conversationId: Long) {
+        val ids = slotOf(conversationId).messageQueue
+        if (ids.isEmpty()) return
+        try {
+            val seqById = ids.zip(messageRepository.deferIdsToEnd(conversationId, ids)).toMap()
+            editSlot(conversationId) {
+                messages = messages.map { m -> seqById[m.id]?.let { m.copy(seq = it) } ?: m }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.e("MainViewModel", "排队消息 seq 后移失败: $e", e)
+        }
+    }
+
+    /**
+     * 用「识图模型」把聊天里附带的图片逐张转成文字描述，拼成一段文本。
+     *
+     * 仅在「聊天模型不支持图片输入 + 已配置识图专用模型」时调用。走 [chatRepository.sendMessage]
+     * 的嵌套请求（不传 conversationId，避开主请求的取消句柄槽）；任一张失败则整体返回空串，
+     * 由调用方降级为「仅发文字 + 提示」。
+     */
+    private suspend fun transcribeImagesForChat(dataUrls: List<String>, vcid: Long): String {
+        val visionProvider = resolveVisionModelForImages() ?: return ""
+        val sb = StringBuilder()
+        dataUrls.forEachIndexed { i, url ->
+            val r = chatRepository.sendMessage(
+                settingsFor(vcid),
+                "请把这张图片的内容完整转成文字：保留其中所有可读的文字、数字、表格结构与关键信息。只输出描述本身，不要寒暄。",
+                imageBase64 = listOf(url),
+                forcedProvider = visionProvider
+            )
+            val desc = r.getOrNull()?.trim()
+            if (desc.isNullOrBlank()) return ""
+            if (dataUrls.size > 1) sb.append("【图片${i + 1}】\n")
+            sb.append(desc)
+            if (i != dataUrls.lastIndex) sb.append("\n\n")
+        }
+        return sb.toString()
     }
 
     fun openSettings(section: String? = null) {
@@ -3107,7 +3168,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             val images = currentAttachments.filter { it.isImage }
-            val imageBase64: List<String> = if (images.isNotEmpty()) {
+            val imageDataUrls: List<String> = if (images.isNotEmpty()) {
                 val encoded = withContext(Dispatchers.IO) {
                     images.map { attachment ->
                         // 优先本地副本（file:// 单次可靠），本地尚未落盘时退回原始 content URI
@@ -3125,8 +3186,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 encoded.mapNotNull { it.second }
             } else emptyList()
+            // 「自定义识图模型总是优先」：只要用户在设置里明确配了识图专用模型，就把图片交给它转成
+            // 文字描述、再把描述当文本发送，不再附 image_url——不论聊天模型是否支持多模态。
+            // 未配置识图模型时维持原行为（直接把图交给聊天模型，支持多模态就走原生）。
+            var imageBase64: List<String> = imageDataUrls
+            var visionImageNote = ""
+            if (imageDataUrls.isNotEmpty() && resolveVisionModelForImages() != null) {
+                val desc = transcribeImagesForChat(imageDataUrls, requestConversationId)
+                imageBase64 = emptyList()
+                if (desc.isBlank()) {
+                    showToast("识图模型识别图片失败，本次仅发送文字")
+                    visionImageNote = "\n\n[用户附带图片，但识图失败，未能获取图片内容]"
+                } else {
+                    visionImageNote = "\n\n[图片内容识别结果]\n$desc"
+                }
+            }
             // 图片不写占位文字：多模态请求已按 image_url parts 单独传图，气泡下方渲染 
             val finalUserText = resolved + fileSuffix
+            // 请求体文本：气泡只显示用户输入，识图转写结果只注入本次请求，不污染历史/通知。
+            val requestText = if (visionImageNote.isBlank()) finalUserText else finalUserText + visionImageNote
             // 合成轮不建用户气泡：正文作为 system 消息进请求（见下方 syntheticMsg），
             // 否则会把「[后台任务完成通知]…」伪装成用户发言，聊天页与历史都被污染。
             val userMessage: ChatMessageModel? = if (isSynthetic) null else ChatMessageModel(
@@ -3189,7 +3267,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // 复用气泡：按 id REPLACE 覆盖掉落库时 queued=true 的那一行。
                 queuedMsgId != null -> {
                     val existing = slotOf(conversationId).messages.firstOrNull { it.id == queuedMsgId }
-                    if (existing != null) messageRepository.insert(conversationId, existing)
+                    if (existing != null) {
+                        // 排队消息**入队时就落库**，当时拿到比本轮回复更小的 seq；真正发出这一刻
+                        // 必须重新分配 seq 并同步回**库**，否则它按旧 seq 排在本轮 AI 回复**上方**。
+                        // 只写库不够：observeAllIds 的 distinctUntilChanged 会吐掉「只改 seq」的变更。
+                        val newSeq = messageRepository.insertOrderedReturningSeq(conversationId, existing)
+                        // 但「写回内存」要分情况——生成中「立即发送」时不能写：
+                        //
+                        // sortedForDisplay 把 seq==0（未落库的实时消息：当前轮用户消息、工具调用、
+                        // 流式正文）当作 Long.MAX_VALUE 排到**最后**。此刻本轮仍在生成（立即发送
+                        // 不等旧轮 finally），这些实时消息都还是 seq=0。若把本条也改成本轮的 newSeq
+                        // （必然小于那些 seq=0），它就会按 seq 插入实时消息**上方**——正是用户看到的
+                        // 「立即发送后消息跑到上一条上面，按停止后才归位」。而本条此刻在消息列表末尾，
+                        // 保持 seq=0 恰好排最底；DB 的 newSeq 交给之后落库重载（isSending=false 回填）纠正。
+                        // 反之，若内存里已无 seq=0（已全部落库/空闲发送），才必须写回 newSeq，
+                        // 否则它仍按入库时的旧 seq 排在已完成的 AI 回复**上方**。
+                        editSlot(conversationId) {
+                            val hasLiveSeq0 = messages.any { it.id != queuedMsgId && it.seq == 0L }
+                            if (!hasLiveSeq0) {
+                                messages = messages.map { if (it.id == queuedMsgId) it.copy(seq = newSeq) else it }
+                            }
+                        }
+                    }
                 }
                 isSynthetic -> { /* 合成轮不落库 */ }
                 else -> messageRepository.insert(conversationId, userMessage!!)
@@ -3445,7 +3544,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 // 故以其 id 作为整组的来源标识（就地压缩回折叠边界时用）。
                                 add(ChatMessageDto("assistant", com.google.gson.JsonNull.INSTANCE, toolCalls = tcList, srcMsgId = done.first().id))
                                 done.forEach { m ->
-                                    add(ChatMessageDto("tool", JsonPrimitive(m.toolResult ?: ""), toolCallId = m.toolCallId, srcMsgId = m.id))
+                                    add(ChatMessageDto("tool", JsonPrimitive(com.wy.openx.data.util.PromptInjectionGuard.sanitizeToolResult(m.toolResult ?: "")), toolCallId = m.toolCallId, srcMsgId = m.id))
                                 }
                             }
                         }
@@ -3473,9 +3572,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 val clean = body.takeIf { it.isNotBlank() }
                                 // 跳过请求失败/出错的报错文本消息，避免污染模型上下文导致持续 400（覆盖历史残留与旧污染）
                                 if (clean != null && !clean.startsWith("请求失败") && !clean.startsWith("请求出错")) {
+                                    // 助手正文也要中和：模型可能把工具结果里的伪标签原样复述进自己的回复，
+                                    // 那条回复入库后每轮被回灌，会形成「自我强化」的劫持循环（模型持续拒绝调工具）。
                                     add(ChatMessageDto(
                                         role = "assistant",
-                                        content = JsonPrimitive(clean),
+                                        content = JsonPrimitive(com.wy.openx.data.util.PromptInjectionGuard.neutralize(clean)),
                                         reasoningContent = reasoning?.takeIf { it.isNotBlank() },
                                         srcMsgId = msg.id
                                     ))
@@ -3486,6 +3587,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 // 「[上下文已压缩]」当成一句真实用户发言
                                 // marker 仅用于排序/切分，摘要才是唯一进入上下文的产物
                                 if (msg.content == COMPACTION_MARKER) {
+                                    mi++
+                                    continue
+                                }
+                                // 正文为空串的用户消息（纯图片气泡）不发：部分上游（OpenRouter/Recursive）
+                                // 会因「 message content cannot be empty 」整轮 400；而历史里本就拿不回原图，
+                                // 送出这条空消息只会污染后续每一轮请求。
+                                if (msg.role == MessageRole.USER && msg.content.isBlank()) {
                                     mi++
                                     continue
                                 }
@@ -3567,7 +3675,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             chatRepository.sendMessage(
                 // 会话合并版：权限档/思考强度按本会话生效值下发（其余字段仍是全局设置）。
-                settingsFor(requestConversationId), syntheticText ?: finalUserText, imageBase64 = imageBase64,
+                settingsFor(requestConversationId), syntheticText ?: requestText, imageBase64 = imageBase64,
                 // 「模型选择模式」开启且本会话选过模型时，用本会话的提供商配置（含 baseUrl/Key/端点）；
                 // null 则仓库层沿用全局当前提供商，行为与改造前一致。
                 forcedProvider = effectiveProviderFor(requestConversationId),
@@ -3647,7 +3755,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         toolCallId = toolCallId, toolName = toolName, toolArguments = toolArgs
                     )
                     editSlot(requestConversationId) {
-                        messages = messages + toolCallMsg
+                        // 插在排队气泡之前：工具消息属于当前轮，不能排到用户排队消息后面。
+                        val settled = messages.dropLastWhile { it.role == MessageRole.USER && it.queued }.size
+                        messages = messages.toMutableList().also { it.add(settled, toolCallMsg) }
                         currentToolName = toolName
                         // 走到工具调用 = 本轮请求已经成功返回，不在重连中。
                         // 与 `flushDeltaToMessages` 同一理由：被打断旧轮的迟到写入不能留在状态上。
@@ -3662,10 +3772,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     // 工具结果统一限幅：readFile 允许读 50MB 文件、git diff 也可能很长，
                     // 而这里的结果会同时进内存消息列表、进 DB、并在下一轮拼进请求。
                     // 原先没有任何上限，一条几十 MB 的工具转储就能把堆顶穿。
-                    val resultContent = clampToolResult(rawResult)
+                    val clampedResult = clampToolResult(rawResult)
+                    // 与聊天页状态圆点共用同一判定（JSON 感知，避免 `"error":null` 被误判为失败）。
+                    // 必须用**净化前**的文本：净化会在顶部加警示横幅，破坏 JSON/终端前缀的识别口径。
+                    val isError = com.wy.openx.data.util.ToolResultStatus.isError(clampedResult)
+                    // 提示词注入中和已上移到 ChatRepository（工具结果进 msgs 前），这里拿到的是已净化文本。
+                    val resultContent = clampedResult
                     val t = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-                    // 与聊天页状态圆点共用同一判定（JSON 感知，避免 `"error":null` 被误判为失败）
-                    val isError = com.wy.openx.data.util.ToolResultStatus.isError(resultContent)
                     // 就地覆盖同一条工具消息：id 不变，内容从 [running] 占位换成最终结果。
                     val toolMsgId = toolMessageIds[toolCallId]
                     val toolResultMsg = ChatMessageModel(
@@ -3827,7 +3940,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             rq.deltaFlushJob = null
             flushDeltaToMessages(requestConversationId)
             val current = rq.messages
-            val lastMsg = current.lastOrNull()
+            // 末尾可能是排队用户气泡，它不属于本轮。用 lastSettledOrNull 跳过，
+            // 否则会把「排队消息」误当 lastMsg：角色判错，更新也会落到排队气泡上。
+            val lastMsg = current.lastSettledOrNull()
             val isSuccess = result.isSuccess
             // Token 统计埋点：归属取**本次请求实际用的**提供商/模型（见 recordLlmCall）
             recordLlmCall(
@@ -3867,8 +3982,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val genMs = lastCallGenMs.takeIf { it > 0L }
                     val updated = lastMsg.copy(content = finalContent, time = replyTime, tokens = perMessageTokens, inputTokens = perMessageInputTokens, cachedInputTokens = perMessageCachedInput, timeMs = elapsedTime, firstTokenMs = ttfbMs, firstContentMs = contentMs, genMs = genMs)
                     val msgs = current.toMutableList()
-                    msgs[msgs.size - 1] = updated
-                    editSlot(requestConversationId) { messages = msgs }
+                    // 按 id 定位：末尾可能有排队气泡，assistant 未必在最后。
+                    val idx = msgs.indexOfLast { it.id == lastMsg.id }
+                    if (idx >= 0) {
+                        msgs[idx] = updated
+                        editSlot(requestConversationId) { messages = msgs }
+                    }
                     if (lastMsg.author == "构建助手") {
                         messageRepository.insert(conversationId, updated)
                     }
@@ -3881,7 +4000,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         firstContentMs = if (firstContentAt > 0L) (firstContentAt - requestStartTime).coerceAtLeast(0L) else null,
                         genMs = lastCallGenMs.takeIf { it > 0L }
                     )
-                    editSlot(requestConversationId) { messages = current + assistantMessage }
+                    // 插在排队气泡之前：本轮回复属于当前轮，排到排队消息之后会乱序。
+                    val insertAt = current.dropLastWhile { it.role == MessageRole.USER && it.queued }.size
+                    editSlot(requestConversationId) { messages = current.toMutableList().also { it.add(insertAt, assistantMessage) } }
                     messageRepository.insert(conversationId, assistantMessage)
                 }
             } else if (!rq.stopRequested) {
@@ -3921,6 +4042,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             uiState = uiState.copy(logs = uiState.logs + "[$replyTime] 模型响应完成")
             // 本轮成功结束：若开了知识提炼，把这轮交给 worker 攒批（攒够 N 轮才真去跑模型）。
             enqueueKnowledgeExtraction(requestConversationId, assistantText)
+            // 本轮回复已落库，先把仍在排队消息的 seq 推到它之后（并同步内存），
+            // 再复位 isSending——否则随后的回流会按旧 seq 把排队消息排到回复上方。
+            deferQueuedMessagesToEnd(requestConversationId)
             editSlot(requestConversationId) {
                 isSending = false
                 currentToolName = null
@@ -3988,6 +4112,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     rq.suppressQueueAutoDequeueOnce = false
                     android.util.Log.i("MainViewModel", "过期轮收尾作废: cid=$requestConversationId myGen=$myGen 当前Gen=${rq.runGeneration}")
                 } else {
+                // 刚一轮成功路径已在 isSending=false 前推过一次；这里覆盖失败/停止等
+                // 不经成功分支的收尾，保证任何出口都把排队消息 seq 排在聊天记录末尾。
+                // 重复调用无害：队列空则直接返回；非空只会再往后推一点，显示序不变。
+                deferQueuedMessagesToEnd(requestConversationId)
                 // 防御性兜底：正常/异常结束都可能存在「工具 call 有、result 缺失」的情况
                 // （网关返回的 tool_call id 与 result 回传的 tool_call_id 不一致、或某工具执行被中断），
                 // 补发一条 result，避免聊天页状态点永久闪烁。
@@ -4025,13 +4153,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } catch (e: Exception) {
                     android.util.Log.e("MainViewModel", "自动压缩后置检查失败: $e", e)
                 }
-                // 先记下是否有排队的用户消息：有的话 processNextQueuedMessage 会立刻起下一轮，
+                // 先记下本会话是否有排队的用户消息：有的话 processNextQueuedMessage 会立刻起下一轮，
                 // 本轮的通知搭那趟车（或它结束时兜底），此处不再另起一轮，避免同会话双开。
-                // 注意读**前台**队列——processNextQueuedMessage 内部就是读前台（既有行为），
-                // 两边口径必须一致，否则判断会错位。
-                val hadQueued = slotOf(uiState.currentConversationId).messageQueue.isNotEmpty()
+                // 口径必须是**本会话**（requestConversationId）：用户可能已切到别的会话，
+                // 取前台会把 A 的队列读成 B 的，两边判断全错位。
+                val hadQueued = slotOf(requestConversationId).messageQueue.isNotEmpty()
                 try {
-                    processNextQueuedMessage()
+                    processNextQueuedMessage(requestConversationId)
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -4100,8 +4228,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun processNextQueuedMessage() {
-        val cid = uiState.currentConversationId
+    /**
+     * 弹出指定会话的队首并发送。
+     *
+     * [conversationId] 必须由调用方传入**发起本轮的那个会话**，不能默认取前台：
+     * 用户切到别的会话后，本轮 finally 才在原会话跑完，此时取 uiState 会去读新前台的队列
+     * ——读到空就直接 return，原会话的排队消息永远发不出去（表现为「AI 跑完了但队列还挂着」）。
+     */
+    private fun processNextQueuedMessage(conversationId: Long = uiState.currentConversationId) {
+        val cid = conversationId
         val slot = slotOf(cid)
         // 「立即发送」打断路径的抑制：被打断那一轮的 finally 里抛掉一次自动出队，
         // 目标消息由 sendQueuedMessage 在 old.join() 后直接 sendMessage 发出。
@@ -4113,12 +4248,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (queue.isEmpty()) return
         // 竞态防护：上游 finally 复位 isSending 后又可能已消费队首并开跑新一轮生成。
         // 若此刻仍在生成，说明队列已被那条链接管，交给「本轮完成后 finally 继续消费」。
-        if (uiState.isSending) return
+        // 读本会话槽位而非 uiState.isSending：后者是前台会话的状态，多会话并行时会误判。
+        if (slot.isSending) return
         val nextId = queue.first()
         val remaining = queue.drop(1)
         // 走 editSlot：队列是会话级状态，copy(uiState) 会写到前台单槽，多会话下互相弹空。
         editSlot(cid) { messageQueue = remaining }
-        sendMessage(nextId)
+        sendMessage(nextId, targetConversationId = cid)
     }
 
     fun cancelQueuedMessage(index: Int) {
@@ -4180,7 +4316,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** 用户主动停止生成：停止后自动发送队列中残留的消息。 */
     fun stopStreamingAndSendQueue() {
         val old = streamJob
-        val hasQueue = slotOf(uiState.currentConversationId).messageQueue.isNotEmpty()
+        val cid = uiState.currentConversationId
+        val hasQueue = slotOf(cid).messageQueue.isNotEmpty()
         stopStreaming()
         if (!hasQueue) return
         // 等待旧协程 finally（复位 isSending + 消费队首开跑）彻底完成后，再补发队尾，避免竞态。
@@ -4188,7 +4325,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // 会在 isSending=true 时被守卫拦截，交给链式 finally 继续消费——绝不重复入队。
         viewModelScope.launch {
             old?.join()
-            processNextQueuedMessage()
+            processNextQueuedMessage(cid)
         }
     }
 
@@ -4199,16 +4336,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (slot.messageQueue.isEmpty()) return
         val wasSending = slot.isSending || slot.streamJob?.isActive == true
         if (!wasSending) {
-            processNextQueuedMessage()
+            processNextQueuedMessage(cid)
             return
         }
         // 生成中：打断当前 AI，随后从头逐条立即发送。
-        val old = slot.streamJob?.takeIf { it.isActive }
-        if (old != null) slot.suppressQueueAutoDequeueOnce = true
         stopStreaming(cid, insertStopNotice = false)
-        // 同上：不等旧轮 finally（阻塞长工具要等几分钟），直接发队首；被作废的旧轮收尾由代次守卫兜底。
+        // 不能设 suppressQueueAutoDequeueOnce：本路径的下发就是靠 processNextQueuedMessage 出队，
+        // 而该函数开头见抑制会「清标记并直接 return」——那会把本次出队自己吃掉，导致一条都发不出、
+        // 气泡一直挂在队列里被隐藏。抑制只适用于「立即发送单条」那条直接 sendMessage 的路径。
+        // 不等旧轮 finally（阻塞长工具要等几分钟）直接发队首；被作废的旧轮收尾由代次守卫跳过。
         viewModelScope.launch {
-            processNextQueuedMessage()
+            processNextQueuedMessage(cid)
         }
     }
 
@@ -4869,6 +5007,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         "xhigh" -> "极高"
         "max" -> "最高"
         else -> "模型默认"
+    }
+
+    /**
+     * 切换本会话的快速模式（对应 OpenAI `service_tier = "fast"`）。
+     *
+     * 纯会话级：不跟随全局、也不影响其它会话（与思考强度的「全局模式」开关无关）。
+     * 槽位立即生效供展示与请求，同时写库供重启恢复。
+     */
+    fun setFastMode(enabled: Boolean) {
+        val cid = uiState.currentConversationId
+        if (slotOf(cid).fastMode == enabled) return
+        editSlot(cid) { fastMode = enabled }
+        viewModelScope.launch { conversationRepository.setFastMode(cid, enabled) }
+        showToast(if (enabled) "本会话快速模式：已开启" else "本会话快速模式：已关闭")
+    }
+
+    /**
+     * 当前会话是否展示快速模式开关：仅 OpenAI 类型提供商（`service_tier` 是其专有参数）。
+     *
+     * 提供商取用口径与请求侧一致：会话选过就用会话的，否则用全局当前提供商。
+     */
+    fun fastModeAvailable(conversationId: Long): Boolean {
+        val type = (effectiveProviderFor(conversationId) ?: activeProvider())?.type
+        return type == com.wy.openx.data.model.ProviderType.OPENAI
     }
 
     /** 刷新项目工作区列表（filesDir/workspace/projects 下子目录名）。 */
@@ -7996,6 +8158,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun activeProvider(): com.wy.openx.data.model.AIProviderConfig? =
         providers.firstOrNull { it.id == uiState.settings.selectedProviderId }
             ?: providers.firstOrNull { it.isEnabled }
+
+    /**
+     * 解析「识图模型」——**不受 modelGlobalMode 限制**。
+     *
+     * 只要用户在设置里明确指定了识图专用 provider+model（且可用），就直接用它。
+     * 与 [resolveSpecialModel] 的区别：后者在会话级模式下一律返回 null（视所有专用模型都跟随会话），
+     * 但「识图」是用户显式指定的能力，会话级模式下也应生效——否则配了识图模型、发图仍按
+     * 聊天模型作为多模态发送，不支持图片的聊天模型会直接 404。返回 null 表示未配置（跟随聊天模型）。
+     */
+    private fun resolveVisionModelForImages(): com.wy.openx.data.model.AIProviderConfig? {
+        val s = uiState.settings
+        val pid = s.visionProviderId
+        val model = s.visionModel
+        if (pid.isBlank() || model.isBlank()) return null
+        val p = providers.firstOrNull { it.id == pid && it.isEnabled } ?: return null
+        if (p.firstUsableApiKey.isBlank()) return null
+        return p.copy(selectedModel = model)
+    }
 
     /**
      * 解析「默认模型」专用模型：kind ∈ "title"/"compaction"/"vision"。

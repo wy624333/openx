@@ -1322,6 +1322,18 @@ class BrowserManager private constructor(
             input.startsWith("../")
 
     /**
+     * 容器路径（或 `file://` URL）→ WebView 可直接加载的宿主 `file://` URL；文件不存在返回 null。
+     *
+     * 供聊天区「就地预览」弹窗使用：那边需要一个 URL 自己 `loadUrl`，而不是把页面导航到浏览器页。
+     * 解析逻辑完全复用 [resolveLocalFileUrl]（`~` 展开、宿主路径直试、容器映射、远程工作区副本），
+     * 不另写一份——两份实现迟早会对不上（如新增别名目录时只改了一处）。
+     *
+     * 走 IO：容器映射可能触发远程工作区的落盘/拷贝。
+     */
+    suspend fun localFileUrl(path: String): String? =
+        withContext(Dispatchers.IO) { resolveLocalFileUrl(path) }
+
+    /**
      * 把本地文件输入解析为 WebView 可加载的 `file://` URL。
      *
      * **为什么需要映射**：WebView 跑在 App 宿主进程，看到的是设备真实文件系统，

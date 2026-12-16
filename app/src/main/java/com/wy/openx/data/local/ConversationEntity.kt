@@ -32,6 +32,16 @@ data class ConversationEntity(
     /** 本会话显式选定的模型名（见 [providerId]）。null = 跟随该提供商的当前选中模型。 */
     val model: String? = null,
     /**
+     * 本会话的「快速模式」开关（仅 [com.wy.openx.data.model.ProviderType.OPENAI] 生效）。
+     *
+     * 开启后请求体带 `service_tier = "fast"`，由服务端走低延迟通道（通常加价）。
+     * 与思考强度**正交**：两者可同时开启，互不影响。
+     *
+     * 为什么必须持久化：原先只活在内存槽位，切走再切回（或重启）就丢，
+     * 而它直接影响计费，用户会以为「开着」实际已经关了。
+     */
+    val fastMode: Boolean = false,
+    /**
      * 标题是否已「定稿」——AI 生成成功（含已过 stripThinkingBlocks）或用户手动改名。
      *
      * 为什么必须持久化：判定标志原先只活在内存 `SessionSlot.titleGeneratedByAi`，

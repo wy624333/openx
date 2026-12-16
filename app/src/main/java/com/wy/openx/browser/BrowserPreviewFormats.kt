@@ -22,7 +22,14 @@ object BrowserPreviewFormats {
     val TEXT_EXTS: Set<String> = setOf(
         "html", "htm", "xhtml", "svg", "xml", "txt", "text", "log",
         "json", "jsonl", "js", "mjs", "css", "md", "markdown",
-        "csv", "tsv", "yaml", "yml", "ini", "conf", "cfg", "toml"
+        "csv", "tsv", "yaml", "yml", "ini", "conf", "cfg", "toml",
+        // 源码：均为纯文本，WebView 按文本预览即可（AI 回复里最常见的可预览类型）
+        "kt", "kts", "java", "groovy", "gradle", "py", "rb", "php", "go",
+        "rs", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "cs", "swift",
+        "m", "mm", "scala", "dart", "lua", "pl", "r", "jl", "hs", "ex",
+        "exs", "erl", "clj", "fs", "vb", "ts", "tsx", "jsx", "vue", "svelte",
+        "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd", "sql", "proto",
+        "cmake", "mk", "dockerfile", "gitignore", "env", "properties"
     )
 
     /** 图片类：Chromium 能直接解码显示的位图 + SVG。 */

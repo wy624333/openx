@@ -69,6 +69,11 @@ class ConversationRepository(private val dao: ConversationDao) {
         dao.updateModelOverride(id, providerId, model)
     }
 
+    suspend fun setFastMode(id: Long, enabled: Boolean) {
+        if (id <= 0L) return
+        dao.updateFastMode(id, enabled)
+    }
+
     suspend fun setPinned(id: Long, pinned: Boolean) {
         dao.updatePinned(id, pinned)
     }

@@ -127,6 +127,8 @@ data class ConsoleUiState(
     val toolPermissionMode: String = "allow",
     /** 当前会话**生效**的思考强度（= 会话覆盖 ?? 全局默认）。 */
     val reasoningEffort: String = "default",
+    /** 当前会话的快速模式开关（会话级，无全局默认）。仅 OpenAI 类型提供商可用。 */
+    val fastMode: Boolean = false,
     /**
      * 当前会话**生效**的提供商 id / 模型名（= 会话选择 ?? 全局当前）。
      *

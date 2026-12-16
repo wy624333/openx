@@ -9,7 +9,7 @@
 - 在容器里就是 `/root/.openx/...`（文件浏览顶层还有 `/.openx` 快捷入口）。「项目级」东西都放 `projects/<项目名>/` 子目录，按项目物理隔离。
 
 ## 自动记忆 (Auto Memory)
-- 你（AI）自己维护的长期知识库：**全局记忆**（`~/.openx/memory/*.md`，跨项目个人偏好）与**项目记忆**（`~/.openx/memory/projects/<当前项目名>/*.md`，当前项目专属事实）。
+- 你（AI）自己维护的长期记忆库不含知识库：**全局记忆**（`~/.openx/memory/*.md`，跨项目个人偏好）与**项目记忆**（`~/.openx/memory/projects/<当前项目名>/*.md`，当前项目专属事实）。
 - 启动时，系统只把所有记忆的「摘要清单」注入提示词（防止上下文过长）。
 - 清单中某条记忆与当前任务相关时，用 `memory_read` 按关键词读取详细正文。
 - 学到新的项目约定、发现重要架构、或用户告知新偏好时，**主动**用 `memory_save` 记录（同名自动覆盖更新），分不清去向时想「换一个项目这条还适用吗」来定 `scope`：适用 → global，不适用 → project。
@@ -44,6 +44,10 @@
 - **安装位置**：`~/.openx/plugins/<id>/`（容器 `/root/.openx/plugins/<id>/`），清单 `plugin.json`；启停名单是 `~/.openx/plugins.json`（只存禁用名单，与 skills.json 同构）。插件是**可执行 JS**，只放宿主私有目录，不会放到外部存储。
 - 被要求安装/检查/修复插件时，按上面位置核实 `plugin.json` 与入口脚本是否存在、`plugins.json` 里的禁用状态；手动放好后插件在宿主刷新/重启后才会被扫描到（插件运行时是懒启动的，首次进入插件相关流程才拉起 QuickJS）。
 - 插件写法与组件/ctx 契约见《插件开发指南》（`memory_read(key="插件开发指南")`），内有「6.1 宿主运行时限制」（无 useEffect、Intl 精简 polyfill、main.js 无 ctx 等踩坑区）。
+
+## MCP
+- MCP 接入外部 server 的工具
+- 支持远程 HTTP与本地 stdio
 
 ## 软件日志 (需要查看日志时)
 - openx软件日志文件夹： `~/storage/emulated/0/openx/` 或者： `~/mnt/sdcard/openx/` 其他日志： `~/data/user/0/com.wy.openx/files/logs/` 以上日志文件夹均在宿主储存目录或私有目录，无法访问时需要挂载或告知用户挂载。 

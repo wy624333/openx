@@ -31,7 +31,12 @@ data class ChatRequest(
      * （如 DeepInfra/Cerebras）支持；openx 由提供商开关 openaiChatCacheKey 控制，
      * 关闭时传 null 不发该字段。
      */
-    @SerializedName("prompt_cache_key") val promptCacheKey: String? = null
+    @SerializedName("prompt_cache_key") val promptCacheKey: String? = null,
+    /**
+     * 服务层级（快速模式）。null = 不发送该字段（关闭）。
+     * 仅 OpenAI 官方端点识别 `service_tier`，取值 `"fast"` 走低延迟通道。
+     */
+    @SerializedName("service_tier") val serviceTier: String? = null
 )
 
 // OpenAI 流式协议：请求 include_usage 后，最后一个 chunk 的 usage 才返回 token 统计

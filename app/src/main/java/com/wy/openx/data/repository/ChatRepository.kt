@@ -78,6 +78,11 @@ data class ProviderCallContext(
      */
     val reasoningEffort: String = "default",
     /**
+     * 本轮是否开启快速模式（会话级，仅 OpenAI 类型提供商生效）。
+     * 开启时请求体带 `service_tier = "fast"`；与 [reasoningEffort] 一样随请求走，不读全局单槽。
+     */
+    val fastMode: Boolean = false,
+    /**
      * 本轮所属会话 id（0 = 未知）。HTTP 句柄按它分槽（见 [ChatRepository.currentCalls]），
      * 停止某会话只取消它自己那条连接。子代理/识图等无会话上下文场景传 0，走兜底槽。
      */
@@ -1092,6 +1097,7 @@ class ChatRepository {
             userAgent = resolvedUserAgent,
             sessionId = sessionId,
             reasoningEffort = settings.reasoningEffort,
+            fastMode = settings.fastMode,
             // 【子代理/专用模型窗口按会话】就地压缩阈值必须随请求走。
             //
             // 原来不传，走默认 0 → compactToolLoopContext 退回全局单槽
@@ -1290,13 +1296,13 @@ class ChatRepository {
         }
         val (resp, usage) = try {
             postChat(ctx, ChatRequest(model, msgs, temperature = temperature,
-                maxTokens = maxTokens, tools = tools, toolChoice = if (tools != null) "auto" else null, reasoningEffort = currentReasoningEffort(ctx)), enableCache)
+                maxTokens = maxTokens, tools = tools, toolChoice = if (tools != null) "auto" else null, reasoningEffort = currentReasoningEffort(ctx), serviceTier = currentServiceTier(ctx)), enableCache)
         } catch (e: Exception) {
             // HTTP 400 时尝试去掉 tools 降级重试
             if (tools != null && e.message?.contains("HTTP 400") == true) {
                 Log.w(TAG, "syncChat 请求失败(400)，降级重试(无tools): ${e.message?.take(100)}")
                 postChat(ctx, ChatRequest(model, msgs, temperature = temperature,
-                    maxTokens = maxTokens, tools = null, toolChoice = null, reasoningEffort = currentReasoningEffort(ctx)), enableCache)
+                    maxTokens = maxTokens, tools = null, toolChoice = null, reasoningEffort = currentReasoningEffort(ctx), serviceTier = currentServiceTier(ctx)), enableCache)
             } else {
                 throw e
             }
@@ -1341,7 +1347,7 @@ class ChatRepository {
             add(ChatMessageDto("user", buildUserContent(userMessage, imageBase64)))
             add(guideMsg("请分析上述查询。如需实时数据（如最新信息、行情等），请调用合适的工具。"))
         }
-        val guideResp = postChat(ctx, ChatRequest(model, guideMsgs, temperature = temperature, maxTokens = maxTokens, tools = tools, toolChoice = if (tools != null) "auto" else null, reasoningEffort = currentReasoningEffort(ctx)), enableCache)
+        val guideResp = postChat(ctx, ChatRequest(model, guideMsgs, temperature = temperature, maxTokens = maxTokens, tools = tools, toolChoice = if (tools != null) "auto" else null, reasoningEffort = currentReasoningEffort(ctx), serviceTier = currentServiceTier(ctx)), enableCache)
         val guideContent = guideResp.first?.choices?.firstOrNull()?.message?.content
         val guideToolCalls = guideResp.first?.choices?.firstOrNull()?.message?.toolCalls
         if (!guideToolCalls.isNullOrEmpty() && toolRegistry != null) {
@@ -1350,7 +1356,7 @@ class ChatRepository {
             return@withContext executeAndFollowUp(ctx, guideMsgs, temperature, maxTokens, tools, safeGuideCalls, toolRegistry, onToolCall, onToolResult, onTokens, onContextTokens, onCompletionTokens, null, onToolCallRequest, onCacheHit, enableCache)
         }
         if (!guideContent.isNullOrBlank()) return@withContext guideContent
-        val retryResp = postChat(ctx, ChatRequest(model, msgs, temperature = temperature, maxTokens = maxTokens, tools = null, reasoningEffort = currentReasoningEffort(ctx)), enableCache)
+        val retryResp = postChat(ctx, ChatRequest(model, msgs, temperature = temperature, maxTokens = maxTokens, tools = null, reasoningEffort = currentReasoningEffort(ctx), serviceTier = currentServiceTier(ctx)), enableCache)
         val retryContent = retryResp.first?.choices?.firstOrNull()?.message?.content
         if (!retryContent.isNullOrBlank()) retryContent else "[AI 处理完成，未返回可显示内容]"
     }
@@ -1394,7 +1400,7 @@ class ChatRepository {
         val outMsgs = if (maskOutbound) msgs.maskedForOutbound(outboundMasker) else msgs
         val payload = ChatRequest(model, outMsgs, temperature = temperature, stream = true,
             streamOptions = com.wy.openx.data.remote.StreamOptions(),
-            maxTokens = maxTokens, tools = tools, toolChoice = if (tools != null) "auto" else null, reasoningEffort = currentReasoningEffort(ctx),
+            maxTokens = maxTokens, tools = tools, toolChoice = if (tools != null) "auto" else null, reasoningEffort = currentReasoningEffort(ctx), serviceTier = currentServiceTier(ctx),
             promptCacheKey = if (ctx.openaiChatCacheKey) ctx.sessionId else null)
         Log.d(TAG, "streamChat payload: ${jsonPreview(gson, payload, 500)}")
 
@@ -1407,7 +1413,7 @@ class ChatRepository {
                     Log.w(TAG, "streamChat 请求失败(400)，降级重试(无tools): ${e.message?.take(100)}")
                     val fallbackPayload = ChatRequest(model, outMsgs, temperature = temperature, stream = true,
                         streamOptions = com.wy.openx.data.remote.StreamOptions(),
-                        maxTokens = maxTokens, tools = null, toolChoice = null, reasoningEffort = currentReasoningEffort(ctx),
+                        maxTokens = maxTokens, tools = null, toolChoice = null, reasoningEffort = currentReasoningEffort(ctx), serviceTier = currentServiceTier(ctx),
                         promptCacheKey = if (ctx.openaiChatCacheKey) ctx.sessionId else null)
                     try {
                         sseCallWithRetry(ctx, fallbackPayload, enableCache, onStreamDelta, onThinkingClosed = onThinkingClosed)
@@ -1599,6 +1605,15 @@ class ChatRepository {
      */
     private fun currentReasoningEffort(ctx: ProviderCallContext): String? =
         ctx.reasoningEffort.takeIf { it.isNotBlank() && it != "default" }
+
+    /**
+     * 当前请求的服务层级（对应 `service_tier`）。关闭时返回 null 不发送该字段。
+     *
+     * 只对 OpenAI 类型放开：`service_tier` 是 OpenAI 官方参数，
+     * 发给其它厂商会被当成未知字段而 400。
+     */
+    private fun currentServiceTier(ctx: ProviderCallContext): String? =
+        "fast".takeIf { ctx.fastMode && ctx.config?.type == com.wy.openx.data.model.ProviderType.OPENAI }
 
     private suspend fun postChat(ctx: ProviderCallContext, req: ChatRequest, enableCache: Boolean = false): Pair<com.wy.openx.data.remote.ChatResponse?, com.wy.openx.data.remote.Usage?> {
         // 出站脱敏：非流式是所有旁路请求（标题、压缩摘要、记忆整理等）的共同出口
@@ -2038,6 +2053,11 @@ class ChatRepository {
             openaiChatCacheKey = p.openaiChatCacheKey,
             userAgent = p.userAgent,
             sessionId = base.sessionId,
+            // 专用模型（标题/压缩/识图）是内部旁路调用，不是用户那轮对话：
+            // 思考强度沿用 base（与改造前一致），但快速模式**不继承**——
+            // 那些调用通常走另一家提供商，且没必要为后台小请求付加急费。
+            reasoningEffort = base.reasoningEffort,
+            fastMode = false,
             // 【同源修复】专用模型 ctx 原来只搬 sessionId，把 conversationId 和
             // contextWindowTokens 全丢了 —— 默认值 0 → 压缩/识图/起标题这些路径
             // 一律退回全局单槽阈值，并发时算错。本轮只是换模型，会话归属没变，
@@ -2288,7 +2308,7 @@ class ChatRepository {
                             continue
                         }
                         val result = resultsById[tc.id]?.first ?: continue
-                        val truncatedResult = projectToolResult(ctx.conversationId, toolName, result)
+                        val truncatedResult = com.wy.openx.data.util.PromptInjectionGuard.sanitizeToolResult(projectToolResult(ctx.conversationId, toolName, result))
                         msgs.add(ChatMessageDto("tool", JsonPrimitive(truncatedResult), toolCallId = tc.id))
                         // ⚠ 传给 VM 落库/显示的必须是**与请求里同一份** `truncatedResult`，不能用
                         // `result.take(2000)`：那会让库里只存 2000 字符，而本轮请求发的是完整版 →
@@ -2324,7 +2344,7 @@ class ChatRepository {
                         // 工具自身异常不打断工具链：作为结果回填给模型继续。
                         "工具执行失败：${e.message ?: e.javaClass.simpleName}"
                     }
-                    val truncatedResult = if (result.length > MAX_TOOL_RESULT_CHARS) result.take(MAX_TOOL_RESULT_CHARS) + "\n\n[结果过长，已截断]" else result
+                    val truncatedResult = com.wy.openx.data.util.PromptInjectionGuard.sanitizeToolResult(if (result.length > MAX_TOOL_RESULT_CHARS) result.take(MAX_TOOL_RESULT_CHARS) + "\n\n[结果过长，已截断]" else result)
                     msgs.add(ChatMessageDto("tool", JsonPrimitive(truncatedResult), toolCallId = tc.id))
                     // 同上：回调传完整结果，保证「库里存的 == 本轮发的」，避免跨回合缩水与数据丢失。
                     onToolResult?.invoke(toolName, tc.id, truncatedResult)
@@ -2483,7 +2503,7 @@ class ChatRepository {
         val sendMsgs = projectForSend(msgs, ctx)
         val payload = ChatRequest(ctx.model, sendMsgs, temperature = temperature, stream = true,
             streamOptions = com.wy.openx.data.remote.StreamOptions(),
-            maxTokens = maxTokens, tools = tools, toolChoice = if (tools != null) "auto" else null, reasoningEffort = currentReasoningEffort(ctx),
+            maxTokens = maxTokens, tools = tools, toolChoice = if (tools != null) "auto" else null, reasoningEffort = currentReasoningEffort(ctx), serviceTier = currentServiceTier(ctx),
             promptCacheKey = if (ctx.openaiChatCacheKey) ctx.sessionId else null)
 
         return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -2494,7 +2514,7 @@ class ChatRepository {
                     Log.w(TAG, "streamFollowUpRound 请求失败(400)，降级重试(无tools): ${e.message?.take(100)}")
                     val fallbackPayload = ChatRequest(model, sendMsgs, temperature = temperature, stream = true,
                         streamOptions = com.wy.openx.data.remote.StreamOptions(),
-                        maxTokens = maxTokens, tools = null, toolChoice = null, reasoningEffort = currentReasoningEffort(ctx),
+                        maxTokens = maxTokens, tools = null, toolChoice = null, reasoningEffort = currentReasoningEffort(ctx), serviceTier = currentServiceTier(ctx),
                         promptCacheKey = if (ctx.openaiChatCacheKey) ctx.sessionId else null)
                     try {
                         sseCallWithRetry(ctx, fallbackPayload, enableCache, onStreamDelta)
@@ -2560,7 +2580,7 @@ class ChatRepository {
         suspend fun attempt(withTools: List<ToolDef>?): Pair<String?, List<ToolCall>?> {
             val payload = ChatRequest(model, msgs, temperature = temperature, stream = null,
                 maxTokens = maxTokens, tools = withTools, toolChoice = if (withTools != null) "auto" else null,
-                reasoningEffort = currentReasoningEffort(ctx),
+                reasoningEffort = currentReasoningEffort(ctx), serviceTier = currentServiceTier(ctx),
                 promptCacheKey = if (ctx.openaiChatCacheKey) ctx.sessionId else null)
             val request = buildChatRequest(ctx, JsonRequestBody(gson, payload, JSON), enableCache, ctx.apiKey)
             val call = clientFor(ctx).newCall(request)
@@ -2767,7 +2787,7 @@ class ChatRepository {
                     // 工具异常回填为结果（，不打断 ReAct 链
                     "工具执行失败：${e.message ?: e.javaClass.simpleName}"
                 }
-                val truncated = if (result.length > MAX_TOOL_RESULT_CHARS) result.take(MAX_TOOL_RESULT_CHARS) + "\n\n[结果过长，已截断]" else result
+                val truncated = com.wy.openx.data.util.PromptInjectionGuard.sanitizeToolResult(if (result.length > MAX_TOOL_RESULT_CHARS) result.take(MAX_TOOL_RESULT_CHARS) + "\n\n[结果过长，已截断]" else result)
                 msgs.add(ChatMessageDto("user", JsonPrimitive("工具 [$toolName] 返回结果：\n$truncated")))
                 // 同上：回调传完整结果，保证「库里存的 == 本轮发的」。
                 onToolResult?.invoke(toolName, tc.id, truncated)
@@ -2787,7 +2807,7 @@ class ChatRepository {
         onCacheHit: ((Boolean, Int) -> Unit)?,
         enableCache: Boolean
     ): String {
-        val req = ChatRequest(ctx.model, msgs, temperature = temperature, maxTokens = maxTokens, tools = null, reasoningEffort = currentReasoningEffort(ctx),
+        val req = ChatRequest(ctx.model, msgs, temperature = temperature, maxTokens = maxTokens, tools = null, reasoningEffort = currentReasoningEffort(ctx), serviceTier = currentServiceTier(ctx),
             promptCacheKey = if (ctx.openaiChatCacheKey) ctx.sessionId else null)
         val (resp, usage) = postChat(ctx, req, enableCache)
         if (usage != null) {
@@ -2817,7 +2837,7 @@ class ChatRepository {
     ): String {
         val payload = ChatRequest(ctx.model, msgs, temperature = temperature, stream = true,
             streamOptions = com.wy.openx.data.remote.StreamOptions(),
-            maxTokens = maxTokens, tools = null, reasoningEffort = currentReasoningEffort(ctx),
+            maxTokens = maxTokens, tools = null, reasoningEffort = currentReasoningEffort(ctx), serviceTier = currentServiceTier(ctx),
             promptCacheKey = if (ctx.openaiChatCacheKey) ctx.sessionId else null)
 
         return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {

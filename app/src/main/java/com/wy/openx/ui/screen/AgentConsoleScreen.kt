@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import androidx.core.content.ContextCompat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -36,6 +37,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -234,6 +236,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -299,6 +302,7 @@ import com.wy.openx.container.FileLogger
 import com.wy.openx.data.util.ChatUtils
 import com.wy.openx.data.model.ChatMessageModel
 import com.wy.openx.data.model.lastSettledOrNull
+import com.wy.openx.data.model.sortedForDisplay
 import com.wy.openx.data.model.ApiPreset
 import com.wy.openx.data.model.MessageRole
 import com.wy.openx.data.model.PendingToolCallInfo
@@ -331,7 +335,13 @@ import com.wy.openx.ui.theme.UserBubbleBg
 import com.wy.openx.ui.theme.UserBubbleFg
 import com.wy.openx.ui.theme.Warning
 import com.wy.openx.ui.theme.isGlassTheme
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.webkit.WebView
+import android.webkit.ConsoleMessage
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
 import android.webkit.WebViewClient
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Dispatchers
@@ -424,6 +434,13 @@ fun AgentConsoleScreen(
     onOpenBrowser: () -> Unit = {},
     /** 侧边栏文件树长按「用浏览器打开」：传入容器路径，打开内置浏览器并加载该文件。 */
     onOpenFileInBrowser: (String) -> Unit = {},
+    /**
+     * 气泡底部「预览」的路径解析：容器路径 → WebView 可加载的宿主 `file://` URL（不存在返回 null）。
+     *
+     * 由 MainActivity 接到 `BrowserManager.localFileUrl`——`~` 展开、容器映射、远程工作区副本
+     * 全在那边，这里不重写一份。默认返回 null，于是弹窗显「无法预览」而不是白屏。
+     */
+    resolvePreviewUrl: suspend (String) -> String? = { null },
     /** 侧边栏文件树长按「加入输入栏」：容器路径 + 文件名，投进聊天输入区当附件。 */
     onAttachToInput: (String, String) -> Unit = { _, _ -> },
     onOpenWorkflow: () -> Unit = {},
@@ -481,6 +498,11 @@ fun AgentConsoleScreen(
      * 做成回调而非值：元数据异步加载，且只在弹窗打开时才需要——不缓存，避免时序问题。
      */
     reasoningEffortOptionsProvider: () -> List<String>? = { null },
+    /** 本会话的快速模式开关（仅 OpenAI 类型提供商可用）。 */
+    fastMode: Boolean = false,
+    /** 是否展示快速模式开关：`service_tier` 是 OpenAI 专有参数，其它厂商不显示。 */
+    fastModeAvailable: Boolean = false,
+    onSetFastMode: (Boolean) -> Unit = {},
     projects: List<String> = emptyList(),
     currentProject: String = "",
     onCreateProject: (String) -> Unit = {},
@@ -655,9 +677,7 @@ fun AgentConsoleScreen(
     // 用户停在底部只看到「卡住、看不到 AI 执行」，一按暂停消息落库拿到 seq 才「冒出来」。
     // 用 `Long.MAX_VALUE` 兜底即可让未落库消息稳定排在已落库消息之后，且它们之间仍按 id（=创建序）排。
     val displayMessages = remember(uiState.messages, uiState.foldedMessages) {
-        (uiState.foldedMessages + uiState.messages).sortedWith(
-            compareBy({ if (it.seq == 0L) Long.MAX_VALUE else it.seq }, { it.id })
-        )
+        (uiState.foldedMessages + uiState.messages).sortedForDisplay()
     }
     // marker → 紧随其后的摘要正文。marker 只是锚点、不进请求也不渲染成气泡，
     // 卡片要显示的文本是它**后面那条**消息，所以在这里配好对。
@@ -781,6 +801,8 @@ fun AgentConsoleScreen(
     // 聊天里点「文件:行号」链接要打开的目标（路径 + 1-based 行号；行号 0 = 无）。
     // 由 [LocalChatFileOpener] 写入（Markdown 链接点击），底部渲染 [FileViewerSheet] 消费。
     var chatLinkTarget by remember { mutableStateOf<Pair<String, Int>?>(null) }
+    // 气泡底部「预览」按钮要渲染的文件（容器路径）：底部渲染 [FileWebPreviewDialog] 消费。
+    var chatPreviewTarget by remember { mutableStateOf<String?>(null) }
     // 搜索命中后的跳转：切到目标会话后消息异步加载，待目标消息出现在列表里再滚动定位；
     // 命中后短暂高亮该气泡，3 秒后自动取消。
     val pendingJump = uiState.pendingMessageJump
@@ -1110,6 +1132,10 @@ fun AgentConsoleScreen(
         )
     }
 
+    // 包一层 Box：预览层要覆盖全屏。不能用 Dialog —— 独立窗口里 WebView 的 WebGL 内容
+    // 不会合成上屏（日志可见 gl/canvas 都正常、渲染循环无异常，画面依旧一片黑），
+    // 而主窗口里的 WebView（内置浏览器）渲染正常。
+    Box(modifier = Modifier.fillMaxSize()) {
     ModalNavigationDrawer(
         drawerState = drawerState,
         // 横屏左栏常驻且顶栏已隐藏 ≡ 按钮，禁掉抽屉滑动手势避免两套入口并存。
@@ -1268,6 +1294,9 @@ fun AgentConsoleScreen(
                 reasoningEffort = reasoningEffort,
                 onSetReasoningEffort = onSetReasoningEffort,
                 reasoningEffortOptionsProvider = reasoningEffortOptionsProvider,
+                fastMode = fastMode,
+                fastModeAvailable = fastModeAvailable,
+                onSetFastMode = onSetFastMode,
                 projects = projects,
                 currentProject = currentProject,
                 onCreateProject = onCreateProject,
@@ -1438,6 +1467,16 @@ fun AgentConsoleScreen(
                                         // 「文件:行号」链接 → 打开内置编辑器并定位该行
                                         onOpenFileLink = { path, line ->
                                             chatLinkTarget = path to line
+                                        },
+                                        // 气泡底部「预览」：不走编辑器，弹 WebView 渲染该文件。
+                                        // 音视频例外——它们需要包一层 <audio>/<video> 包装页，
+                                        // 裸 loadUrl 只会白屏，交给内置浏览器（那边已有包装页）。
+                                        onPreviewFile = { path ->
+                                            if (com.wy.openx.browser.BrowserPreviewFormats.mediaKind(path) != null) {
+                                                onOpenFileInBrowser(path)
+                                            } else {
+                                                chatPreviewTarget = path
+                                            }
                                         }
                                     )
                                 }
@@ -1911,6 +1950,19 @@ ThinkingBlock(
         }
     }
 
+        chatPreviewTarget?.let { target ->
+            FileWebPreviewOverlay(
+                path = target,
+                resolveUrl = resolvePreviewUrl,
+                onOpenInBrowser = {
+                    chatPreviewTarget = null
+                    onOpenFileInBrowser(target)
+                },
+                onDismiss = { chatPreviewTarget = null }
+            )
+        }
+    }
+
 
     // 并行执行批内工具时频繁撞限流（429）：这不是「出错」，而是「当前并发度超过了
     // 供应商容忍度」。给一键切回串行的入口，免得用户为关一个开关跑去设置页翻三级。
@@ -2362,6 +2414,10 @@ private fun ClaudeBottomBar(
     onSetReasoningEffort: (String) -> Unit = {},
     /** 见 [AgentConsoleScreen] 同名参数：当前模型支持的思考强度档位，null = 全量。 */
     reasoningEffortOptionsProvider: () -> List<String>? = { null },
+    /** 见 [AgentConsoleScreen] 同名参数。 */
+    fastMode: Boolean = false,
+    fastModeAvailable: Boolean = false,
+    onSetFastMode: (Boolean) -> Unit = {},
     projects: List<String> = emptyList(),
     currentProject: String = "",
     onCreateProject: (String) -> Unit = {},
@@ -3064,6 +3120,19 @@ Surface(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(bottom = 12.dp)
                 )
+                // 快速模式（service_tier=fast）：仅 OpenAI 类型提供商展示。
+                // 放在 LazyColumn 之外，作为固定开关行，不随档位列表滚动。
+                // 切换后**不关闭**弹窗，便于与思考强度一起调整。
+                if (fastModeAvailable) {
+                    ModeSheetRow(
+                        active = fastMode,
+                        icon = { Icon(Icons.Default.Bolt, contentDescription = null, tint = if (fastMode) Accent else TextPrimary, modifier = Modifier.size(18.dp)) },
+                        title = "快速模式",
+                        subtitle = "响应更快，可能产生额外费用",
+                        onClick = { onSetFastMode(!fastMode) }
+                    )
+                    HorizontalDivider(color = Border, modifier = Modifier.padding(top = 8.dp))
+                }
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3671,7 +3740,12 @@ private fun ClaudeMessageBubble(
     /** 「从此处新建分支」：用户消息与助手回复都提供。 */
     onFork: (() -> Unit)? = null,
     /** 聊天里点「文件:行号」链接 → (容器路径, 1-based 行号；0=无行号)。null=不接管，走系统浏览器。 */
-    onOpenFileLink: ((String, Int) -> Unit)? = null
+    onOpenFileLink: ((String, Int) -> Unit)? = null,
+    /**
+     * 气泡底部「预览」入口：传入正文里指向可预览文件的容器路径。
+     * 点链接本身仍走 [onOpenFileLink]（编辑器），这条是**另一条**渲染路径。
+     */
+    onPreviewFile: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val isToolCall = msg.toolName != null && msg.role == "assistant"
@@ -3892,6 +3966,28 @@ private fun ClaudeMessageBubble(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+
+                // 正文里指向可预览文件（html/svg/图片/文本…）的链接：给一条**渲染**入口。
+                // 点链接本身仍是编辑器（LocalChatFileOpener），两条路互不影响。
+                val previewFiles = remember(bodyContent) { previewableFileLinks(bodyContent) }
+                if (previewFiles.isNotEmpty() && onPreviewFile != null) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    previewFiles.forEach { target ->
+                        TextButton(
+                            onClick = { onPreviewFile(target) },
+                            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Text(
+                                "▶ 预览 ${target.substringAfterLast('/')}",
+                                fontSize = 12.sp,
+                                color = Accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
@@ -9065,4 +9161,252 @@ private fun MessageSpeakButton(
             modifier = Modifier.size(14.dp)
         )
     }
+}
+
+/**
+ * 聊天区「就地预览」弹窗：用 WebView 渲染一个本地文件。
+ *
+ * 与浏览器页的分工：这里只做「看一眼」——无地址栏、无多标签。页面复杂到弹窗里跑不动时，
+ * 右上角「用浏览器打开」把同一路径交给内置浏览器（那边有完整的缩放/多标签/控制台）。
+ *
+ * WebView 只开 `allowFileAccess`，**不开** `allowFileAccessFromFileURLs` /
+ * `allowUniversalAccessFromFileURLs`——后两者会让 file:// 页面能读取任意本地文件并发往网络。
+ * 相对路径的 css/js/图片靠前者即可加载，与 `BrowserManager.configureWebView` 同一套策略。
+ */
+@Composable
+private fun FileWebPreviewOverlay(
+    path: String,
+    resolveUrl: suspend (String) -> String?,
+    onOpenInBrowser: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val name = remember(path) { path.substringAfterLast('/') }
+    // 纯文本类（md/txt/代码…）不能让 WebView 当裸文本加载：那样配色由 WebView 的深色模式
+    // 决定，深色主题下就是黑底灰字。改为自己包一层浅色 HTML，配色可控。
+    val asPlainText = remember(path) {
+        val ext = com.wy.openx.browser.BrowserPreviewFormats.extOf(path)
+        ext in com.wy.openx.browser.BrowserPreviewFormats.TEXT_EXTS && ext !in RAW_RENDER_EXTS
+    }
+    var url by remember(path) { mutableStateOf<String?>(null) }
+    var htmlDoc by remember(path) { mutableStateOf<String?>(null) }
+    var failed by remember(path) { mutableStateOf(false) }
+    val webViewRef = remember { mutableStateOf<WebView?>(null) }
+
+    BackHandler(onBack = onDismiss)
+
+    LaunchedEffect(path) {
+        val resolved = resolveUrl(path)
+        if (resolved == null) {
+            failed = true
+            return@LaunchedEffect
+        }
+        url = resolved
+        if (asPlainText) {
+            val doc = withContext(Dispatchers.IO) { previewTextAsHtml(resolved) }
+            if (doc == null) failed = true else htmlDoc = doc
+        }
+    }
+
+    // WebView 持有原生资源，关闭时必须显式销毁，否则每预览一次泄漏一个 Chromium 实例。
+    DisposableEffect(path) {
+        onDispose { webViewRef.value?.destroy() }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.55f))
+            .clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) { onDismiss() },
+        contentAlignment = Alignment.Center
+    ) {
+        // ⚠ 这里刻意用普通 Box 而非 Surface(shape=...)：Compose 的圆角会加 clip +
+        // graphicsLayer，强制子 View 离屏合成，WebView 的 WebGL 内容就上不了屏
+        //（表现为页面背景可见、canvas 一片黑，而控制台里 GL 上下文一切正常）。
+        // 内置浏览器同样是把 WebView 放进无裁剪的普通容器（BrowserManager.attachContainerView）。
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(0.96f)
+                .fillMaxHeight(0.9f)
+                // 吞掉点击，避免点到弹窗内部也关闭（遮罩层才负责关闭）
+                .clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) { }
+                .background(Panel),
+        ) {
+            Column {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 4.dp, top = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = name,
+                        fontWeight = FontWeight.Bold,
+                        color = TextPrimary,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onOpenInBrowser) {
+                        Text("用浏览器打开", fontSize = 12.sp, color = Accent)
+                    }
+                    TextButton(onClick = onDismiss) {
+                        Text("关闭", fontSize = 12.sp, color = Accent)
+                    }
+                }
+                val resolvedUrl = url
+                val doc = htmlDoc
+                val ready = if (asPlainText) doc != null else resolvedUrl != null
+                when {
+                    failed -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            "无法预览：文件不存在或路径无法解析",
+                            color = TextSecondary,
+                            fontSize = 13.sp
+                        )
+                    }
+                    !ready -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.dp,
+                            color = Accent
+                        )
+                    }
+                    else -> key(resolvedUrl, doc) {
+                        AndroidView(
+                            // 与内置浏览器同构：返回一个普通 FrameLayout，WebView 以 MATCH_PARENT
+                            // 放进去（BrowserManager.attachContainerView 就是这么做的）。
+                            factory = { ctx ->
+                                FrameLayout(ctx).apply {
+                                    val wv = WebView(ctx)
+                                    wv.webViewClient = object : WebViewClient() {
+                                        override fun onReceivedError(
+                                            view: WebView?,
+                                            request: android.webkit.WebResourceRequest?,
+                                            error: android.webkit.WebResourceError?
+                                        ) {
+                                            FileLogger.w(
+                                                "FilePreview",
+                                                "加载失败 ${request?.url} -> ${error?.description}"
+                                            )
+                                        }
+
+                                        override fun onPageFinished(view: WebView?, url: String?) {
+                                            FileLogger.i(
+                                                "FilePreview",
+                                                "加载完成 $url (${view?.width}x${view?.height})"
+                                            )
+                                        }
+                                    }
+                                    // 页面自身若报错（如 WebGL 上下文创建失败、scene.js 抛异常），
+                                    // 只会在控制台留一行，界面上就是一片黑。落到日志里才查得动。
+                                    wv.webChromeClient = object : WebChromeClient() {
+                                        override fun onConsoleMessage(msg: ConsoleMessage): Boolean {
+                                            FileLogger.w(
+                                                "FilePreview",
+                                                "${msg.messageLevel()} ${msg.message()} @${msg.lineNumber()}"
+                                            )
+                                            return true
+                                        }
+                                    }
+                                    wv.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                                    wv.settings.javaScriptEnabled = true
+                                    wv.settings.domStorageEnabled = true
+                                    wv.settings.allowFileAccess = true
+                                    wv.settings.loadWithOverviewMode = true
+                                    wv.settings.useWideViewPort = true
+                                    wv.settings.builtInZoomControls = true
+                                    wv.settings.displayZoomControls = false
+                                    // 预览要忠实呈现文件自身配色：关掉系统算法深色反转，
+                                    // 否则浅色页面会被整体反成深色。
+                                    disableAlgorithmicDarkening(wv.settings)
+                                    wv.setBackgroundColor(android.graphics.Color.WHITE)
+                                    if (doc != null) {
+                                        wv.loadDataWithBaseURL(resolvedUrl, doc, "text/html", "utf-8", null)
+                                    } else {
+                                        wv.loadUrl(resolvedUrl!!)
+                                    }
+                                    addView(
+                                        wv,
+                                        ViewGroup.LayoutParams(
+                                            ViewGroup.LayoutParams.MATCH_PARENT,
+                                            ViewGroup.LayoutParams.MATCH_PARENT
+                                        )
+                                    )
+                                    webViewRef.value = wv
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 交给 WebView 原样渲染的扩展名：HTML 系列与 SVG 自带样式/矢量结构，包一层反而会破坏。 */
+private val RAW_RENDER_EXTS = setOf("html", "htm", "xhtml", "svg")
+
+/** 纯文本预览的读取上限：再大的文件也没人会在弹窗里翻，超出部分截断并注明。 */
+private const val MAX_PREVIEW_TEXT_BYTES = 2 * 1024 * 1024
+
+/**
+ * 关闭 WebView 的算法深色反转。
+ *
+ * 预览的职责是「忠实呈现文件长什么样」：工作区里的 HTML/SVG 多半是浅色页面，
+ * 被系统深色模式整体反转后颜色全错，用户看到的不是自己写的页面。
+ * API 33 起是 [WebSettings.isAlgorithmicDarkeningAllowed]，29~32 是已废弃的 `forceDark`。
+ */
+private fun disableAlgorithmicDarkening(settings: WebSettings) {
+    when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+            runCatching { settings.isAlgorithmicDarkeningAllowed = false }
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+            @Suppress("DEPRECATION")
+            runCatching { settings.forceDark = WebSettings.FORCE_DARK_OFF }
+    }
+}
+
+/**
+ * 纯文本文件 → 浅色自包含 HTML（`<pre>` 保留换行）。
+ *
+ * 为什么不用 `loadUrl(file://...)`：WebView 对裸文本用内置的文本视图渲染，配色、行距、
+ * 边距全由 Chromium 与系统深色模式决定，深色主题下就是黑底灰字。包一层 HTML 后
+ * 字体/行距/背景都能定住，也顺手解决了「不能缩放、没有留白」的观感问题。
+ *
+ * @return 文件读不到时返回 null（调用方显示「无法预览」）。
+ */
+private fun previewTextAsHtml(fileUrl: String): String? {
+    val rawPath = runCatching { Uri.parse(fileUrl).path }.getOrNull() ?: return null
+    val file = java.io.File(rawPath)
+    if (!file.isFile) return null
+    val bytes = runCatching {
+        file.inputStream().use { input ->
+            val buf = ByteArray(MAX_PREVIEW_TEXT_BYTES)
+            var read = 0
+            while (read < buf.size) {
+                val n = input.read(buf, read, buf.size - read)
+                if (n <= 0) break
+                read += n
+            }
+            buf.copyOf(read)
+        }
+    }.getOrNull() ?: return null
+    val escaped = String(bytes, Charsets.UTF_8)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    val note = if (file.length() > bytes.size) "\n\n…（文件较大，仅显示前 2 MB）" else ""
+    return """
+        |<!doctype html>
+        |<html><head><meta charset="utf-8">
+        |<meta name="viewport" content="width=device-width,initial-scale=1">
+        |<style>
+        |:root{color-scheme:light}
+        |html,body{margin:0;background:#ffffff;color:#1f2328}
+        |body{padding:14px 16px;font:13px/1.7 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+        |pre{margin:0;white-space:pre-wrap;word-break:break-word}
+        |</style></head><body><pre>$escaped$note</pre></body></html>
+    """.trimMargin()
 }

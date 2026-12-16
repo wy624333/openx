@@ -184,6 +184,18 @@ class MessageRepository(private val dao: MessageDao) {
     }
 
     /**
+     * 与 [insert] 相同（REPLACE 同一 id、赋 `MAX(seq)+1`），但返回分配到的 seq。
+     * 排队消息发出时用它拿新 seq 同步内存。
+     */
+    suspend fun insertOrderedReturningSeq(conversationId: Long, message: ChatMessageModel): Long =
+        dao.insertOrderedReturningSeq(conversationId, message.toEntity(conversationId))
+
+    /**
+     * 把仍在排队的消息的显示序号推到会话末尾，返回与 [ids] 平行的新 seq 列表。
+     */
+    suspend fun deferIdsToEnd(conversationId: Long, ids: List<Long>): List<Long> =
+        dao.deferIdsToEnd(conversationId, ids)
+    /**
      * 分支会话：把整理好的消息整批复制进新会话（单事务）。
      *
      * 调用方负责把 id 归零、处理 folded/queued（见 `ConversationForkPolicy`）；

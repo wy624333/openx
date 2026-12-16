@@ -275,6 +275,12 @@ class SessionSlot(val conversationId: Long) {
     var reasoningEffortOverride: String? = null
 
     /**
+     * 本会话的快速模式开关。真源在 Room（conversations.fastMode），这里只是内存镜像。
+     * 与思考强度不同，它**没有**全局默认可跟——默认就是关。
+     */
+    var fastMode: Boolean = false
+
+    /**
      * 本会话显式选定的提供商 id（「模型选择模式」开关开启时才有值）；
      * null = 跟随全局当前提供商。真源在 Room（conversations.providerId），这里只是它的内存镜像。
      */
@@ -406,6 +412,7 @@ class SessionSlot(val conversationId: Long) {
         // 所以 syncFromUi 里**不能**写这两个字段——那会把「跟随全局」固化成永久覆盖。
         toolPermissionMode = toolPermissionModeOverride ?: base.settings.toolPermissionMode,
         reasoningEffort = reasoningEffortOverride ?: base.settings.reasoningEffort,
+        fastMode = fastMode,
         // 模型选择同理：没选过就跟随全局（base.settings 那份是当前生效的提供商/模型）。
         // 注意这两个字段是**展示用派生值**，syncFromUi 不搬。
         //

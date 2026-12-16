@@ -82,6 +82,18 @@ data class ChatMessageModel(
 fun List<ChatMessageModel>.lastSettledOrNull(): ChatMessageModel? =
     dropLastWhile { it.role == MessageRole.USER && it.queued }.lastOrNull()
 
+/**
+ * 按显示序排序：已落库的按 `seq`，未落库（`seq == 0`）排到最后。
+ *
+ * ⚠ `seq == 0` 这一组**不再按 id 兜底**，而是保持列表原有相对顺序（sortedWith 稳定）。
+ * 踩过的坑：排队消息在入队时就建好气泡、拿到一个很小的内存 id，而本轮 AI 回复是
+ * 事后才建的（id 更大）。一旦按 id 兜底，排队消息就被顶到回复**之前**，表现为
+ * 「队列消息自动发出后，跑到 AI 回复上面」。
+ * 列表顺序本身就是创建顺序，比 id 更可信（id 有两套来源，见 MessageEntity.seq）。
+ */
+fun List<ChatMessageModel>.sortedForDisplay(): List<ChatMessageModel> =
+    sortedWith(compareBy({ if (it.seq == 0L) Long.MAX_VALUE else it.seq }, { if (it.seq == 0L) 0L else it.id }))
+
 data class ConversationModel(
     val id: Long,
     val title: String,
@@ -102,6 +114,11 @@ data class ConversationModel(
     val providerId: String? = null,
     /** 本会话显式选定的模型名。null = 跟随该提供商的当前选中模型。 */
     val model: String? = null,
+    /**
+     * 本会话的快速模式开关（仅 OpenAI 类型提供商生效，对应请求体 `service_tier = "fast"`）。
+     * 与思考强度正交，可同时开启。
+     */
+    val fastMode: Boolean = false,
     /**
      * 标题是否已定稿：AI 生成成功或用户手动改名。true 后不再自动生成标题。
      * 持久化以扛住 App 重启（原先只在内存，重启即重生成并覆盖）。
@@ -412,6 +429,14 @@ data class AppSettings(
 
     /** 思考强度的「全局设置模式」开关，语义同 [toolPermissionGlobalMode]。 */
     val reasoningEffortGlobalMode: Boolean = false,
+
+    /**
+     * 快速模式（对应 OpenAI 的 `service_tier = "fast"`）。
+     *
+     * 这里只作为**下发载体**：真正生效的值由 VM 按会话注入
+     * （见 `settingsFor`），不是用户可在设置页调的全局项——快速模式是会话级开关。
+     */
+    val fastMode: Boolean = false,
 
     /**
      * 模型选择的「全局设置模式」开关（**默认关**）。与上面两个开关**方向一致**：

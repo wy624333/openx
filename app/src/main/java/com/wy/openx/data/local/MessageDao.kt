@@ -43,8 +43,16 @@ interface MessageDao {
     // 用户看到「卡片跑到最上面、历史消失」。seq 由 [insertOrdered] 统一分配，与 id 解耦。
     // `seq` 相同时（迁移回填的旧数据）用 id 兜底，保证稳定序。
 
-    /** 会话内全部消息 id（**不分折叠**）：UI 单一列表的变更检测源（对齐 RC2 的 `getMessagesBySession`）。 */
-    @Query("SELECT id FROM messages WHERE conversationId = :conversationId ORDER BY id ASC")
+    /**
+     * 会话内全部消息 id（**不分折叠**）：UI 单一列表的变更检测源（对齐 RC2 的 `getMessagesBySession`）。
+     *
+     * ⚠ 按 **seq** 排而不是 id：这个列表是 `distinctUntilChanged` 的比较对象，按 seq 排
+     * 才能让「只改显示序、不改 id」的写入也触发回流。踩过的坑：排队消息入队即落库
+     * 拿到小 seq，本轮回复落库后被排到回复**上方**；收尾把它推到末尾时 id 集合纹丝
+     * 不动，回流被 distinct 吐掉，UI 永远停在错误顺序。
+     * 展示顺序由 `loadAllMessagesOfConversation` 自己排，这里只决定变更检测的敏感度。
+     */
+    @Query("SELECT id FROM messages WHERE conversationId = :conversationId ORDER BY seq ASC, id ASC")
     fun observeAllIds(conversationId: Long): Flow<List<Long>>
 
     /**
@@ -280,6 +288,19 @@ interface MessageDao {
     suspend fun maxSeq(conversationId: Long): Long
 
     /**
+     * 在同事务内给 [message] 赋 `MAX(seq)+1` 再 REPLACE 写入，返回分配到的 seq。
+     *
+     * 与 [insertOrdered] 相同，只是把新 seq 返回给调用方——排队消息「真正发出」这一刻
+     * 需要把新 seq 同步回内存，否则它按入队时的旧 seq 排在本轮 AI 回复**上方**。
+     */
+    @Transaction
+    suspend fun insertOrderedReturningSeq(conversationId: Long, message: MessageEntity): Long {
+        val seq = nextSeq(conversationId)
+        insert(message.copy(conversationId = conversationId, seq = seq))
+        return seq
+    }
+
+    /**
      * 未折叠消息（= 当前上下文）的 id，按显示序 `seq, id` 升序。
      *
      * [commitCompaction] 用它在插入 marker/摘要**之前**取「保留尾」的原始顺序：
@@ -291,6 +312,26 @@ interface MessageDao {
     /** 重排显示序号（仅供 [commitCompaction] 把保留尾挪到 marker/摘要之后）。 */
     @Query("UPDATE messages SET seq = :seq WHERE id = :id AND conversationId = :conversationId")
     suspend fun setSeq(conversationId: Long, id: Long, seq: Long)
+
+    /**
+     * 把一组消息的显示序号按给定顺序推到会话末尾，返回与 [ids] 平行的新 seq 列表。
+     *
+     * 用于「排队消息」：它入队即落库，seq 会先于本轮 assistant；本轮回复落库后
+     * 不推一把，回流就按旧 seq 把它排在回复**上方**。返回新 seq 是为了让调用方
+     * 同步写内存——Room 回流会被 `distinctUntilChanged` 吐掉，不能依赖它。
+     */
+    @Transaction
+    suspend fun deferIdsToEnd(conversationId: Long, ids: List<Long>): List<Long> {
+        if (ids.isEmpty()) return emptyList()
+        var base = maxSeq(conversationId)
+        val assigned = ArrayList<Long>(ids.size)
+        ids.forEach { id ->
+            base += 1
+            setSeq(conversationId, id, base)
+            assigned += base
+        }
+        return assigned
+    }
 
     @Query("UPDATE messages SET toolResult = :result WHERE id = :id")
     suspend fun updateToolResult(id: Long, result: String)
