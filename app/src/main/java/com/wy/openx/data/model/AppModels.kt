@@ -258,15 +258,27 @@ data class AppSettings(
      * 否则新装（没写进 DataStore）与首帧默认值会不一致。
      */
     val systemPrompt: String = "你是一个聪明、有用的AI助手。",
+    /**
+     * 当前角色 id（全局单角色）。空串 = 不启用角色，不注入任何身份正文。
+     *
+     * 角色本体存 Room 的 `roles` 表（见 [com.wy.openx.data.local.RoleEntity]），
+     * 这里只存「选中的是哪个」——与提供商表的 selectedProviderId 同口径。
+     */
+    val currentRoleId: String = "",
     val temperature: Float = 0.7f,
+    /**
+     * 是否自定义 [maxTokens]。默认关闭：请求里不发送 max_tokens，由模型网关按自己的默认上限处理。
+     * 关闭时 [maxTokens] 仅作为上下文窗口的兜底估算值，不随请求发出。
+     */
+    val maxTokensCustom: Boolean = false,
     /**
      * 单次回复的最大输出 token。
      *
-     * 默认 16384（而非 4096）：写代码/大文件时，内容作为**模型输出**吐出来，
-     * 4096 会在长文件写到一半被硬截断 → 工具参数是残缺 JSON → 写出半截文件。
-     * 16384 能覆盖大多数单文件；更长的文件仍建议用 writeFile + appendFile 分块。
+     * 默认 65536（64K）：写代码/大文件时，内容作为**模型输出**吐出来，小额度会在长文件写到一半
+     * 被硬截断 → 工具参数是残缺 JSON → 写出半截文件。65536 能覆盖绝大多数单文件；
+     * 再长的文件仍建议用 writeFile + appendFile 分块。
      */
-    val maxTokens: String = "16384",
+    val maxTokens: String = "65536",
     /**
      * 压缩摘要请求的最大输出 token（与 [maxTokens] 相互独立）。
      *
@@ -274,6 +286,13 @@ data class AppSettings(
      * 一起被调大/调小——写大文件需要大 maxTokens，但摘要没必要跟着放大。
      */
     val compactionMaxTokens: String = "4096",
+    /**
+     * 单会话最多保留的**压缩层数**（历史轮次上限）。
+     *
+     * 每次压缩新增一层「折叠原文 + marker + 摘要」；长跑会话会无限叠层、存储越滚越大。
+     * 超过本值的层会被整层删除（含折叠原文，不可恢复）。默认 10。
+     */
+    val compactionKeepLayers: String = "10",
     val enableStream: Boolean = true,
     val autoToolCall: Boolean = true,
     val currentProject: String = "",
@@ -457,6 +476,30 @@ data class AppSettings(
     val modelGlobalMode: Boolean = false,
 
     /**
+     * 首次响应超时（秒，偏好设置）：等待首个响应数据块的最长时间；**0 = 不限制**。
+     * 默认 120（与此前写死的首字节看门狗一致）。
+     */
+    val firstByteTimeoutSec: Int = 120,
+
+    /**
+     * 数据块超时（秒，偏好设置）：两个响应数据块之间的最长等待；**0 = 不限制**。
+     * 默认 300（与此前 OkHttp 读超时一致）。
+     */
+    val streamIdleTimeoutSec: Int = 300,
+
+    /**
+     * 网络失败后的重试次数（偏好设置）：不含首次请求；**0 = 不重试**。
+     * 默认 6（与此前写死的 MAX_RETRIES 一致）。
+     */
+    val maxNetworkRetries: Int = 6,
+
+    /**
+     * MCP 请求超时（秒，偏好设置）：MCP 出网请求与连接超时；stdio 最低 120 秒；**0 = 不限制**。
+     * 默认 60。
+     */
+    val mcpRequestTimeoutSec: Int = 60,
+
+    /**
      * 自动归档天数（偏好设置）：**0 = 关闭**（默认）。
      * 大于 0 时，启动会话列表后把「超过该天数未活跃」的会话批量归档进「历史」页。
      * 与加密传输等并列，属于「偏好设置」区。
@@ -637,3 +680,46 @@ data class ExternalWorkspace(
     val name: String = "",
     val path: String = ""
 )
+
+/** 角色头像的呈现类型。 */
+enum class RoleAvatarKind {
+    /** 头像是一个 emoji 字符，存于 [Role.avatarValue]。 */
+    EMOJI,
+
+    /** 头像是一张本地图片（路径），存于 [Role.avatarValue]。 */
+    IMAGE,
+
+    /** 不显示头像。 */
+    NONE
+}
+
+/**
+ * 角色：接手「AI 该以什么身份、什么职责回答」这一维度。
+ *
+ * 全局单角色——设置里选定一个角色作为当前角色（[AppSettings.currentRoleId]），所有会话都用它，
+ * 其 [identityPrompt] 注入系统提示词最前。空 [identityPrompt] 表示该角色不额外注入身份。
+ */
+data class Role(
+    val id: String,
+    val name: String,
+    /** 一句话简介，只在角色列表展示，不进系统提示词。 */
+    val description: String = "",
+    /** 注入系统提示词最前的身份正文。 */
+    val identityPrompt: String = "",
+    val avatarKind: RoleAvatarKind = RoleAvatarKind.NONE,
+    /** 头像内容：emoji 字符或本地图片路径；[avatarKind] 为 NONE 时无意义。 */
+    val avatarValue: String = "",
+    /** 列表排序权重，数值越小越靠前。 */
+    val sortOrder: Int = 0,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L
+) {
+    companion object {
+        /**
+         * 角色名称的 UTF-8 字节上限（约 8 个中文字或 24 个英文字母）。
+         *
+         * 按字节而非字数限：让中英文都能输入到接近同一个展示宽度，列表行不会因长名称撑坏布局。
+         */
+        const val NAME_MAX_BYTES = 24
+    }
+}

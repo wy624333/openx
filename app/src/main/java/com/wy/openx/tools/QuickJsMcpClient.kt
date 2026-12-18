@@ -196,7 +196,7 @@ __mcpReg("mcp-memory",[
                 "mcp:builtin:callTool"
             ) ?: return "Error: Built-in MCP handler returned null"
         } else if (config.isHttp) {
-            raw = http.callTool(config, tool, args)
+            raw = http.callTool(config, tool, args, timeout)
         } else {
             raw = bridge.callTool(config, tool, args, timeout)
         }

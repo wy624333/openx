@@ -153,7 +153,9 @@ fun ManageCard(
      * 这类场景应该用本槽位。
      */
     titleBadges: @Composable () -> Unit = {},
-    trailing: @Composable () -> Unit = {}
+    trailing: @Composable () -> Unit = {},
+    /** 自定义左侧图标区内容（如角色头像）；不传则用 [icon]。 */
+    iconContent: (@Composable () -> Unit)? = null
 ) {
     Surface(
         onClick = onClick,
@@ -172,7 +174,8 @@ fun ManageCard(
                     .background(Accent.copy(alpha = 0.14f)),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(icon, contentDescription = null, tint = Accent, modifier = Modifier.size(18.dp))
+                if (iconContent != null) iconContent()
+                else Icon(icon, contentDescription = null, tint = Accent, modifier = Modifier.size(18.dp))
             }
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {

@@ -197,6 +197,13 @@ data class ConsoleUiState(
      * 开关只在注入处过滤（见 MainViewModel 组装 system prompt 的地方）。
      */
     val agentRuleItems: List<com.wy.openx.data.store.AgentRule> = emptyList(),
+    /**
+     * 全部角色（按 sortOrder 排序），设置页「角色」子页用。
+     *
+     * 与 [agentRuleItems] 同为「全量展示」：当前选中哪个角色看 `settings.currentRoleId`，
+     * 不在本列表里重复存。
+     */
+    val roleItems: List<com.wy.openx.data.model.Role> = emptyList(),
     val totalTokens: Long = 0L,
     val totalInputTokens: Long = 0L,
     val tokenDetails: Map<String, Long> = emptyMap(),

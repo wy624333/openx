@@ -37,8 +37,14 @@ class BrowserPreviewFormatsTest {
 
     @Test
     fun `Chromium 不支持的容器不进入口`() {
-        listOf("a.mkv", "b.avi", "c.pdf", "d.docx", "e.zip", "f.ts", "g.rmvb")
+        listOf("a.mkv", "b.avi", "c.pdf", "d.docx", "e.zip", "g.rmvb")
             .forEach { assertFalse(it, BrowserPreviewFormats.isPreviewable(it)) }
+    }
+
+    @Test
+    fun `ts 按 TypeScript 源码预览而非 MPEG-TS 容器`() {
+        assertTrue(BrowserPreviewFormats.isPreviewable("main.ts"))
+        assertNull(BrowserPreviewFormats.mediaKind("main.ts"))
     }
 
     @Test

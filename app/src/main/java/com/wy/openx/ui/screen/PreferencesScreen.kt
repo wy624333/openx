@@ -17,28 +17,43 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.Autorenew
 import androidx.compose.material.icons.outlined.Brightness6
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.DataUsage
+import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.PictureInPictureAlt
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Power
 import androidx.compose.material.icons.outlined.Send
+import androidx.compose.material.icons.outlined.Timer
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wy.openx.data.model.AppSettings
@@ -47,6 +62,7 @@ import com.wy.openx.ui.theme.BgPrimary
 import com.wy.openx.ui.theme.BgSecondary
 import com.wy.openx.ui.theme.Border
 import com.wy.openx.ui.theme.PageBg
+import com.wy.openx.ui.theme.Panel
 import com.wy.openx.ui.theme.PanelAlt
 import com.wy.openx.ui.theme.TextPrimary
 import com.wy.openx.ui.theme.TextSecondary
@@ -67,6 +83,7 @@ fun PreferencesScreen(
     onAutoArchiveDaysChanged: (Int) -> Unit = {}
 ) {
     val context = LocalContext.current
+    var networkEdit by remember { mutableStateOf<NetworkEdit?>(null) }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -192,6 +209,44 @@ fun PreferencesScreen(
 
             Spacer(Modifier.height(22.dp))
 
+            // ===== 网络 =====
+            GroupLabel("网络")
+
+            SettingsRow(
+                icon = Icons.Outlined.Timer,
+                title = "首次响应超时",
+                subtitle = "等待第一个响应数据块的最长时间；0 = 不限制",
+                onClick = { networkEdit = NetworkEdit.FirstByte },
+                trailing = { ValueTrailing("${settings.firstByteTimeoutSec} 秒") }
+            )
+            RowDivider()
+
+            SettingsRow(
+                icon = Icons.Outlined.DataUsage,
+                title = "数据块超时",
+                subtitle = "两个响应数据块之间的最长等待；0 = 不限制",
+                onClick = { networkEdit = NetworkEdit.StreamIdle },
+                trailing = { ValueTrailing("${settings.streamIdleTimeoutSec} 秒") }
+            )
+            RowDivider()
+
+            SettingsRow(
+                icon = Icons.Outlined.Autorenew,
+                title = "重试次数",
+                subtitle = "网络失败后的指数退避重试次数（不含首次请求）；0 = 不重试",
+                onClick = { networkEdit = NetworkEdit.Retries },
+                trailing = { ValueTrailing("${settings.maxNetworkRetries} 次") }
+            )
+
+            Spacer(Modifier.height(22.dp))
+
+            // ===== 工具 =====
+            GroupLabel("工具")
+
+            McpTimeoutRow(settings) { networkEdit = NetworkEdit.McpTimeout }
+
+            Spacer(Modifier.height(22.dp))
+
             // ===== 会话 =====
             GroupLabel("会话")
 
@@ -253,6 +308,111 @@ fun PreferencesScreen(
             Spacer(Modifier.height(32.dp))
         }
     }
+
+    networkEdit?.let { which ->
+        when (which) {
+            NetworkEdit.FirstByte -> NumberEditDialog(
+                title = "首次响应超时", unit = "秒", initial = settings.firstByteTimeoutSec, maxValue = 86_400,
+                hint = "等待第一个响应数据块的最长时间；0 = 不限制。默认 120 秒。",
+                onDismiss = { networkEdit = null },
+                onConfirm = { onUpdate(settings.copy(firstByteTimeoutSec = it)); networkEdit = null }
+            )
+            NetworkEdit.StreamIdle -> NumberEditDialog(
+                title = "数据块超时", unit = "秒", initial = settings.streamIdleTimeoutSec, maxValue = 86_400,
+                hint = "两个响应数据块之间的最长等待；0 = 不限制。默认 300 秒。",
+                onDismiss = { networkEdit = null },
+                onConfirm = { onUpdate(settings.copy(streamIdleTimeoutSec = it)); networkEdit = null }
+            )
+            NetworkEdit.Retries -> NumberEditDialog(
+                title = "重试次数", unit = "次", initial = settings.maxNetworkRetries, maxValue = 20,
+                hint = "网络失败后的指数退避重试次数（不含首次请求）；0 = 不重试。默认 6 次。",
+                onDismiss = { networkEdit = null },
+                onConfirm = { onUpdate(settings.copy(maxNetworkRetries = it)); networkEdit = null }
+            )
+            NetworkEdit.McpTimeout -> NumberEditDialog(
+                title = "MCP 请求超时", unit = "秒", initial = settings.mcpRequestTimeoutSec, maxValue = 3_600,
+                hint = "单次 MCP 工具调用的最长等待；0 = 不限制。默认 60 秒；stdio 类型至少 120 秒。",
+                onDismiss = { networkEdit = null },
+                onConfirm = { onUpdate(settings.copy(mcpRequestTimeoutSec = it)); networkEdit = null }
+            )
+        }
+    }
+}
+
+private enum class NetworkEdit { FirstByte, StreamIdle, Retries, McpTimeout }
+
+@Composable
+private fun McpTimeoutRow(settings: AppSettings, onClick: () -> Unit) {
+    SettingsRow(
+        icon = Icons.Outlined.Hub,
+        title = "MCP 请求超时",
+        subtitle = "单次 MCP 工具调用的最长等待；0 = 不限制",
+        onClick = onClick,
+        trailing = {
+            ValueTrailing(if (settings.mcpRequestTimeoutSec > 0) "${settings.mcpRequestTimeoutSec} 秒" else "不限制")
+        }
+    )
+}
+
+@Composable
+private fun ValueTrailing(text: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(text, color = TextSecondary, fontSize = 12.sp)
+        Spacer(Modifier.width(2.dp))
+        Icon(
+            Icons.Outlined.ChevronRight,
+            contentDescription = null,
+            tint = TextSecondary,
+            modifier = Modifier.size(16.dp)
+        )
+    }
+}
+
+@Composable
+private fun NumberEditDialog(
+    title: String,
+    unit: String,
+    initial: Int,
+    hint: String,
+    maxValue: Int,
+    onDismiss: () -> Unit,
+    onConfirm: (Int) -> Unit
+) {
+    var text by remember(initial) { mutableStateOf(initial.toString()) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title, color = TextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+        text = {
+            Column {
+                Text(hint, color = TextSecondary, fontSize = 12.sp, lineHeight = 17.sp)
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it.filter { c -> c.isDigit() }.take(6) },
+                    singleLine = true,
+                    label = { Text(unit, color = TextSecondary) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Accent, unfocusedBorderColor = Border,
+                        focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary,
+                        cursorColor = Accent
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm((text.toIntOrNull() ?: initial).coerceIn(0, maxValue)) },
+                enabled = text.isNotEmpty()
+            ) { Text("确定", color = Accent) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消", color = TextSecondary) }
+        },
+        containerColor = Panel
+    )
 }
 
 @Composable
@@ -300,11 +460,13 @@ private fun SettingsRow(
     icon: ImageVector,
     title: String,
     subtitle: String?,
+    onClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

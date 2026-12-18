@@ -524,6 +524,7 @@ private fun AppPageHost(vm: MainViewModel, page: AppScreen, exitApp: () -> Unit)
                             onOpenPermissions = { vm.openPermissions() },
                             onOpenStorageUsage = { vm.openStorageUsage() },
                             onOpenPrompts = { vm.openPrompts() },
+                            onOpenRoles = { vm.openRoles() },
                             onOpenAbout = { vm.openAbout() },
                             onExportBackup = { out, sections, pwd, cb -> vm.exportBackup(out, sections, pwd, cb) },
                             onInspectBackup = { input, pwd, cb -> vm.inspectBackup(input, pwd, cb) },
@@ -702,6 +703,20 @@ private fun AppPageHost(vm: MainViewModel, page: AppScreen, exitApp: () -> Unit)
                             },
                             hasProject = vm.uiState.settings.currentProject.isNotBlank(),
                             projectName = vm.uiState.settings.currentProject
+                        )
+                    }
+                    // 设置 → 角色：全局单角色的管理（返回键回设置页）
+                    AppScreen.Roles -> {
+                        com.wy.openx.ui.screen.RoleManageScreen(
+                            roles = vm.uiState.roleItems,
+                            currentRoleId = vm.uiState.settings.currentRoleId,
+                            onBack = { vm.backToSettings() },
+                            onSelect = { vm.selectRole(it) },
+                            onSave = { existing, name, desc, identity, kind, value ->
+                                vm.saveRole(existing, name, desc, identity, kind, value)
+                            },
+                            onDelete = { vm.deleteRole(it) },
+                            onSaveAvatar = { uri, cb -> vm.saveRoleAvatar(uri, cb) }
                         )
                     }
                     AppScreen.Logs -> {

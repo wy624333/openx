@@ -48,6 +48,7 @@ import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.SaveAlt
 import androidx.compose.material.icons.outlined.Compress
@@ -111,10 +112,13 @@ private val QUICK_MODELS = listOf(
 private val LANGUAGES = listOf("跟随系统", "简体中文")
 
 /** 「最大输出 tokens」空输入时的兜底值，须与 AppSettings.maxTokens 默认一致。 */
-private const val DEFAULT_MAX_TOKENS = "16384"
+private const val DEFAULT_MAX_TOKENS = "65536"
 
 /** 「压缩摘要输出上限」空输入时的兜底值，须与 AppSettings.compactionMaxTokens 默认一致。 */
 private const val DEFAULT_COMPACTION_MAX_TOKENS = "4096"
+
+/** 「上下文历史层清理」空输入时的兜底值，须与 AppSettings.compactionKeepLayers 默认一致。 */
+private const val DEFAULT_COMPACTION_KEEP_LAYERS = "10"
 
 /** 界面分区的「外观设置」入口副标题：主题 + 背景图状态一目了然，不用点进去看。 */
 private fun appearanceSummary(themeName: String, bgEnabled: Boolean, bgSourceType: String): String {
@@ -247,6 +251,8 @@ fun SettingsScreen(
     onOpenStorageUsage: () -> Unit = {},
     /** 打开「提示词」子页（内置 AI 行为规则：查看 / 编辑 / 启停）。 */
     onOpenPrompts: () -> Unit = {},
+    /** 打开「角色」子页（全局单角色的管理：新建 / 编辑 / 删除 / 选用）。 */
+    onOpenRoles: () -> Unit = {},
     /** 打开「关于」子页（版本 / 构建时间 / 仓库等）。 */
     onOpenAbout: () -> Unit = {},
     /** 设置「外部替换」版本号：恢复备份后递增，触发下方本地状态重新播种。 */
@@ -366,7 +372,9 @@ fun SettingsScreen(
     var thinkingAlwaysExpanded by remember { mutableStateOf(settings.thinkingAlwaysExpanded) }
     var contextRatio by remember { mutableStateOf(settings.contextRatio) }
     var maxTokensInput by remember { mutableStateOf(settings.maxTokens) }
+    var maxTokensCustom by remember { mutableStateOf(settings.maxTokensCustom) }
     var compactionMaxTokensInput by remember { mutableStateOf(settings.compactionMaxTokens) }
+    var compactionKeepLayersInput by remember { mutableStateOf(settings.compactionKeepLayers) }
     var toolAllowList by remember { mutableStateOf(settings.toolAllowList) }
     var showToolAllowDialog by remember { mutableStateOf(false) }
 
@@ -393,6 +401,8 @@ fun SettingsScreen(
     var showSubAgentHelp by remember { mutableStateOf(false) }
     var showToolsHelp by remember { mutableStateOf(false) }
     var showRuntimeEnvHelp by remember { mutableStateOf(false) }
+    var showModelHelp by remember { mutableStateOf(false) }
+    var showDefaultModelsHelp by remember { mutableStateOf(false) }
     var subagentReadOnly by remember { mutableStateOf(settings.subagentReadOnly) }
     var showSubagentModelSheet by remember { mutableStateOf(false) }
     var imageGenProviderId by remember { mutableStateOf(settings.imageGenProviderId) }
@@ -480,8 +490,10 @@ fun SettingsScreen(
             voiceAutoSpeak = voiceAutoSpeak,
             maskOutbound = maskOutbound,
             contextRatio = contextRatio,
+            maxTokensCustom = maxTokensCustom,
             maxTokens = maxTokensInput.toIntOrNull()?.takeIf { it > 0 }?.toString() ?: DEFAULT_MAX_TOKENS,
             compactionMaxTokens = compactionMaxTokensInput.toIntOrNull()?.takeIf { it > 0 }?.toString() ?: DEFAULT_COMPACTION_MAX_TOKENS,
+            compactionKeepLayers = compactionKeepLayersInput.toIntOrNull()?.takeIf { it > 0 }?.toString() ?: DEFAULT_COMPACTION_KEEP_LAYERS,
             toolAllowList = toolAllowList,
             visionProviderId = visionProviderId,
             visionModel = visionModel,
@@ -517,8 +529,8 @@ fun SettingsScreen(
         bgEnabled, bgSourceType, bgLocalPath, bgRemoteUrl, bgBlurSigma, bgOverlayAlpha,
         bgBrightness, bgFocalX, bgFocalY, bgImageScale,
         vibrateOnComplete, notificationSound, autoScroll, pluginQuickBarExpanded, thinkingAlwaysExpanded, voiceAutoSpeak, maskOutbound,
-        compactUseDefault, contextRatio, maxTokensInput,
-        compactionMaxTokensInput, toolAllowList,
+        compactUseDefault, contextRatio, maxTokensInput, maxTokensCustom,
+        compactionMaxTokensInput, compactionKeepLayersInput, toolAllowList,
         selectedPreset, selectedProviderType, selectedApiPresetName,
         visionProviderId, visionModel, compactionProviderId, compactionModel, titleProviderId, titleModel,
         knowledgeProviderId, knowledgeModel, knowledgeExtractEnabled, knowledgeExtractEveryN,
@@ -561,7 +573,9 @@ fun SettingsScreen(
         showLogs = settings.showLogs
         compactUseDefault = settings.compactUseDefault
         maxTokensInput = settings.maxTokens
+        maxTokensCustom = settings.maxTokensCustom
         compactionMaxTokensInput = settings.compactionMaxTokens
+        compactionKeepLayersInput = settings.compactionKeepLayers
         language = settings.language
         rules = settings.rules
         selectedPreset = settings.provider
@@ -961,6 +975,8 @@ fun SettingsScreen(
                 "subagent" -> { { showSubAgentHelp = true } }
                 "tools" -> { { showToolsHelp = true } }
                 "runtimeenv" -> { { showRuntimeEnvHelp = true } }
+                "model" -> { { showModelHelp = true } }
+                "defaultModels" -> { { showDefaultModelsHelp = true } }
                 else -> null
             }
             if (helpOnClick != null) {
@@ -1016,32 +1032,50 @@ fun SettingsScreen(
         Column(modifier = Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
             var showPresetsSheet by remember { mutableStateOf(false) }
 
-            // ===== 分区导航 =====
+            // ===== 分区导航（按功能分组） =====
             // 主页只放「[图标] 标题 > 副标题」入口；点进去后同一页内切换为分区内容。
+            // 按「模型与对话 / 界面与交互 / AI 能力 / 系统与数据」四组归类，避免十几条平铺一条长龙。
             if (openSection == null) {
+                SettingsGroupHeader("模型与对话")
                 SettingsCard {
-                    SettingsNavRow("偏好设置", "自动归档、会话行为等", Icons.Outlined.ToggleOn) {
-                        onOpenPreferences()
-                    }
-                    SettingsCardDivider()
                     SettingsNavRow("API 配置", "服务商、密钥、模型与预设", Icons.Outlined.Api) {
                         enterSection("api")
-                    }
-                    SettingsCardDivider()
-                    SettingsNavRow("上下文配置", "自动压缩、上下文阈值", Icons.Outlined.Tune) {
-                        enterSection("model")
                     }
                     SettingsCardDivider()
                     SettingsNavRow("默认模型", "识图、压缩与起标题的专用模型", Icons.Outlined.AutoAwesome) {
                         enterSection("defaultModels")
                     }
                     SettingsCardDivider()
+                    SettingsNavRow("上下文配置", "自动压缩、上下文阈值", Icons.Outlined.Tune) {
+                        enterSection("model")
+                    }
+                    SettingsCardDivider()
+                    SettingsNavRow("角色", "全局单角色：AI 的身份与职责", Icons.Outlined.Person) {
+                        onOpenRoles()
+                    }
+                }
+
+                SettingsGroupHeader("界面与交互")
+                SettingsCard {
                     SettingsNavRow("界面", "主题、字号、语言、显示", Icons.Outlined.Palette) {
                         enterSection("ui")
                     }
                     SettingsCardDivider()
                     SettingsNavRow("通知", "完成提醒、振动与提示音", Icons.Outlined.Notifications) {
                         enterSection("notify")
+                    }
+                    SettingsCardDivider()
+                    SettingsNavRow("偏好设置", "自动归档、会话行为等", Icons.Outlined.ToggleOn) {
+                        onOpenPreferences()
+                    }
+                }
+
+                SettingsGroupHeader("AI 能力")
+                SettingsCard {
+                    // 内置提示词独立子页（不在「高级」里塞表单）：要列表 + 详情预览 + 编辑弹层，
+                    // 与「偏好设置」「存储占用」同类，走独立页面而非同页分区。
+                    SettingsNavRow("提示词", "内置 AI 行为规则：查看、编辑与启停", Icons.Outlined.Article) {
+                        onOpenPrompts()
                     }
                     SettingsCardDivider()
                     SettingsNavRow("子代理设置", "并发、超时与强制只读", Icons.Outlined.Psychology) {
@@ -1055,13 +1089,10 @@ fun SettingsScreen(
                     SettingsNavRow("高级", "系统提示词与项目规则", Icons.Outlined.MoreHoriz) {
                         enterSection("advanced")
                     }
-                    SettingsCardDivider()
-                    // 内置提示词独立子页（不在「高级」里塞表单）：要列表 + 详情预览 + 编辑弹层，
-                    // 与「偏好设置」「存储占用」同类，走独立页面而非同页分区。
-                    SettingsNavRow("提示词", "内置 AI 行为规则：查看、编辑与启停", Icons.Outlined.Article) {
-                        onOpenPrompts()
-                    }
-                    SettingsCardDivider()
+                }
+
+                SettingsGroupHeader("系统与数据")
+                SettingsCard {
                     SettingsNavRow("容器", "Linux 容器与镜像", Icons.Outlined.Dns) {
                         enterSection("container")
                     }
@@ -1081,7 +1112,6 @@ fun SettingsScreen(
                     SettingsNavRow("存储占用", "查看各类数据占用并清理", Icons.Filled.SdStorage) {
                         onOpenStorageUsage()
                     }
-                    SettingsCardDivider()
                 }
             } else {
                 // 分区内容页不再挂单独的返回条：顶栏已显示分区名且返回键会先回主页，
@@ -1206,63 +1236,26 @@ fun SettingsScreen(
 
             // ===== 上下文配置（可折叠） =====
             if (openSection == "model") {
-                SettingsCard {
-                    Text("上下文窗口基于每个模型的设置（模型右侧「设置」按钮），自动压缩时按当前模型的上下文窗口计算阈值。", color = TextSecondary, fontSize = 12.sp)
-                    Spacer(modifier = Modifier.height(12.dp))
-                    // 跟随默认开关 = 80% 阈值（与 ChatRepository 工具循环、ViewModel 事后自动压缩同口径）；
-                    // 关闭后才露出手动滑块 50%~95%
-                    SettingsToggleRow("使用默认阈值", "按上下文窗口 80% 触发压缩", compactUseDefault) { compactUseDefault = it }
-                    if (!compactUseDefault) {
-                        CompactionThresholdSlider(contextRatio) { contextRatio = it }
-                    }
-                    Spacer(modifier = Modifier.height(12.dp))
-                    HorizontalDivider(color = Border.copy(alpha = 0.5f), thickness = 0.5.dp)
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text("最大输出 tokens", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        "单次回复最多生成的 token 数（含思维链与工具调用参数）。当前：${maxTokensInput.ifBlank { "默认 $DEFAULT_MAX_TOKENS" }}。写大文件易被截断，建议不小于 $DEFAULT_MAX_TOKENS。",
-                        color = TextSecondary, fontSize = 11.sp
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = maxTokensInput,
-                        onValueChange = { maxTokensInput = it.filter { c -> c.isDigit() }.take(7) },
-                        modifier = Modifier.fillMaxWidth(), singleLine = true,
-                        label = { Text("最大输出 tokens", color = TextSecondary) },
-                        placeholder = { Text("默认 $DEFAULT_MAX_TOKENS", color = TextSecondary.copy(alpha = 0.5f)) },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-                        colors = tfColors(), shape = RoundedCornerShape(12.dp)
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text("压缩摘要输出上限", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        "压缩上下文时生成摘要的单次输出上限，与上面的「最大输出」相互独立。当前：${compactionMaxTokensInput.ifBlank { "默认 $DEFAULT_COMPACTION_MAX_TOKENS" }}。摘要较短，一般 $DEFAULT_COMPACTION_MAX_TOKENS 足够。",
-                        color = TextSecondary, fontSize = 11.sp
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = compactionMaxTokensInput,
-                        onValueChange = { compactionMaxTokensInput = it.filter { c -> c.isDigit() }.take(7) },
-                        modifier = Modifier.fillMaxWidth(), singleLine = true,
-                        label = { Text("压缩摘要输出上限", color = TextSecondary) },
-                        placeholder = { Text("默认 $DEFAULT_COMPACTION_MAX_TOKENS", color = TextSecondary.copy(alpha = 0.5f)) },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
-                        colors = tfColors(), shape = RoundedCornerShape(12.dp)
-                    )
-                }
+                ContextConfigCard(
+                    compactUseDefault = compactUseDefault,
+                    onCompactUseDefaultChange = { compactUseDefault = it },
+                    contextRatio = contextRatio,
+                    onContextRatioChange = { contextRatio = it },
+                    maxTokensCustom = maxTokensCustom,
+                    onMaxTokensCustomChange = { maxTokensCustom = it },
+                    maxTokensInput = maxTokensInput,
+                    onMaxTokensInputChange = { maxTokensInput = it },
+                    compactionMaxTokensInput = compactionMaxTokensInput,
+                    onCompactionMaxTokensInputChange = { compactionMaxTokensInput = it },
+                    compactionKeepLayersInput = compactionKeepLayersInput,
+                    onCompactionKeepLayersInputChange = { compactionKeepLayersInput = it }
+                )
             }
 
             // ===== 默认模型（识图 / 压缩 / 起标题 专用模型） =====
             if (openSection == "defaultModels") {
                 SectionHeader("专用模型", expanded = null)
                 SettingsCard {
-                    Text(
-                        "为特定用途指定专用模型；识图/压缩/起标题未指定时跟随当前聊天模型，生图模型需要支持图像输出的模型且必须单独指定。",
-                        color = TextSecondary, fontSize = 12.sp
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
                     DefaultModelSettingRow(
                         icon = Icons.Outlined.PhotoLibrary,
                         label = "识图模型",
@@ -1326,7 +1319,6 @@ fun SettingsScreen(
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("知识提炼", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-                            Text("每轮对话结束后由提炼模型抽取经验，存进知识库供以后查询", fontSize = 11.sp, color = TextSecondary)
                         }
                         Switch(checked = knowledgeExtractEnabled, onCheckedChange = { knowledgeExtractEnabled = it },
                             colors = SwitchDefaults.colors(checkedThumbColor = MaterialTheme.colorScheme.onPrimary, checkedTrackColor = Accent, uncheckedThumbColor = TextSecondary, uncheckedTrackColor = Border))
@@ -1676,6 +1668,12 @@ fun SettingsScreen(
                     onDismiss = { showRuntimeEnvHelp = false }
                 )
             }
+            SettingsHelpDialogs(
+                showModelHelp = showModelHelp,
+                onDismissModelHelp = { showModelHelp = false },
+                showDefaultModelsHelp = showDefaultModelsHelp,
+                onDismissDefaultModelsHelp = { showDefaultModelsHelp = false }
+            )
 
             // ===== 工具（可折叠） =====
             if (openSection == "tools") {
@@ -2447,92 +2445,13 @@ fun SettingsScreen(
         // ===== 以下为「主页专属」区块：用量统计 / 日志 / 版本 =====
         // 必须只在主页（openSection == null）显示。
         if (openSection == null) {
-            var dbSummary by remember { mutableStateOf<com.wy.openx.data.local.CallSummary?>(null) }
-            LaunchedEffect(llmCallRecordDao) {
-                val d = llmCallRecordDao ?: return@LaunchedEffect
-                d.getSummary(0L).collect { dbSummary = it }
-            }
-            val cached = dbSummary?.cachedInputTokens ?: 0L
-            val calls = dbSummary?.calls ?: 0
-            val totalIn = dbSummary?.inputTokens ?: 0L
-            val totalOut = dbSummary?.outputTokens ?: 0L
-
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onOpenTokenStats() }
-                        .padding(top = 4.dp, bottom = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.BarChart, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("用量统计", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.padding(top = 2.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Icon(Icons.Default.Cached, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(12.dp))
-                                Text(formatTokens(cached), fontSize = 11.sp, color = TextSecondary)
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Icon(Icons.Default.CallReceived, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(12.dp))
-                                Text("调用 $calls 次", fontSize = 11.sp, color = TextSecondary)
-                            }
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Icon(Icons.Default.CallMade, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(12.dp))
-                                Text("↑${formatTokens(totalIn)} ↓${formatTokens(totalOut)}", fontSize = 11.sp, color = TextSecondary)
-                            }
-                        }
-                    }
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextSecondary.copy(alpha = 0.6f), modifier = Modifier.size(18.dp))
-                }
-                HorizontalDivider(color = Border.copy(alpha = 0.5f), thickness = 0.5.dp)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onOpenLogs() }
-                        .padding(vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.Description, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("运行日志", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-                        Text("查看应用运行日志", fontSize = 11.sp, color = TextSecondary, modifier = Modifier.padding(top = 2.dp))
-                    }
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextSecondary.copy(alpha = 0.6f), modifier = Modifier.size(18.dp))
-                }
-                HorizontalDivider(color = Border.copy(alpha = 0.5f), thickness = 0.5.dp)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onOpenAbout() }
-                        .padding(vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(Icons.Default.Info, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("版本", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-                        Text(com.wy.openx.BuildConfig.VERSION_NAME, fontSize = 11.sp, color = TextSecondary, modifier = Modifier.padding(top = 2.dp))
-                    }
-                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextSecondary.copy(alpha = 0.6f), modifier = Modifier.size(18.dp))
-                }
-            }
-            // ===== 底部：仅保留退出（设置改动即时保存，已无「保存设置」按钮） =====
-            Spacer(modifier = Modifier.height(16.dp))
-            OutlinedButton(
-                onClick = onExitApp,
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFEF4444)),
-                border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.5f)),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().height(44.dp)
-            ) { Text("退出软件", fontSize = 15.sp, fontWeight = FontWeight.Medium) }
-            Spacer(modifier = Modifier.height(32.dp))
+            HomeFooterSection(
+                llmCallRecordDao = llmCallRecordDao,
+                onOpenTokenStats = onOpenTokenStats,
+                onOpenLogs = onOpenLogs,
+                onOpenAbout = onOpenAbout,
+                onExitApp = onExitApp
+            )
         }
         }
     }
@@ -2908,14 +2827,19 @@ private fun SettingsCard(content: @Composable () -> Unit) {
  * 比下方的提供商行多缩进一截。
  */
 @Composable
-private fun ProviderBrandHeader(brand: String) {
+private fun SettingsGroupHeader(title: String) {
     Text(
-        brand,
+        title,
         color = TextSecondary,
         fontSize = 12.sp,
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 4.dp)
     )
+}
+
+@Composable
+private fun ProviderBrandHeader(brand: String) {
+    SettingsGroupHeader(brand)
 }
 
 /** 已下载镜像的文件是否仍在（文件被删后回到可重新下载态）。 */
@@ -3023,6 +2947,223 @@ private fun SettingsToggleRow(label: String, subtitle: String, checked: Boolean,
     }
     // 本行**没有图标**，文字从行首开始，故分隔线不缩进（原来缩进 16 是因为行内自带 16 内边距）。
     HorizontalDivider(color = Border.copy(alpha = 0.5f), thickness = 0.5.dp)
+}
+
+/**
+ * 主页底部：用量统计 / 运行日志 / 版本入口，以及退出软件按钮。
+ */
+@Composable
+private fun HomeFooterSection(
+    llmCallRecordDao: com.wy.openx.data.local.LlmCallRecordDao?,
+    onOpenTokenStats: () -> Unit,
+    onOpenLogs: () -> Unit,
+    onOpenAbout: () -> Unit,
+    onExitApp: () -> Unit
+) {
+    var dbSummary by remember { mutableStateOf<com.wy.openx.data.local.CallSummary?>(null) }
+    LaunchedEffect(llmCallRecordDao) {
+        val d = llmCallRecordDao ?: return@LaunchedEffect
+        d.getSummary(0L).collect { dbSummary = it }
+    }
+    val cached = dbSummary?.cachedInputTokens ?: 0L
+    val calls = dbSummary?.calls ?: 0
+    val totalIn = dbSummary?.inputTokens ?: 0L
+    val totalOut = dbSummary?.outputTokens ?: 0L
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onOpenTokenStats() }
+                .padding(top = 4.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.BarChart, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("用量统计", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(top = 2.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Icon(Icons.Default.Cached, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(12.dp))
+                        Text(formatTokens(cached), fontSize = 11.sp, color = TextSecondary)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Icon(Icons.Default.CallReceived, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(12.dp))
+                        Text("调用 $calls 次", fontSize = 11.sp, color = TextSecondary)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Icon(Icons.Default.CallMade, contentDescription = null, tint = TextSecondary, modifier = Modifier.size(12.dp))
+                        Text("↑${formatTokens(totalIn)} ↓${formatTokens(totalOut)}", fontSize = 11.sp, color = TextSecondary)
+                    }
+                }
+            }
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextSecondary.copy(alpha = 0.6f), modifier = Modifier.size(18.dp))
+        }
+        HorizontalDivider(color = Border.copy(alpha = 0.5f), thickness = 0.5.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onOpenLogs() }
+                .padding(vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.Description, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("运行日志", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                Text("查看应用运行日志", fontSize = 11.sp, color = TextSecondary, modifier = Modifier.padding(top = 2.dp))
+            }
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextSecondary.copy(alpha = 0.6f), modifier = Modifier.size(18.dp))
+        }
+        HorizontalDivider(color = Border.copy(alpha = 0.5f), thickness = 0.5.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onOpenAbout() }
+                .padding(vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.Info, contentDescription = null, tint = TextPrimary, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text("版本", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+                Text(com.wy.openx.BuildConfig.VERSION_NAME, fontSize = 11.sp, color = TextSecondary, modifier = Modifier.padding(top = 2.dp))
+            }
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = TextSecondary.copy(alpha = 0.6f), modifier = Modifier.size(18.dp))
+        }
+    }
+    Spacer(modifier = Modifier.height(16.dp))
+    OutlinedButton(
+        onClick = onExitApp,
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFEF4444)),
+        border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.5f)),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().height(44.dp)
+    ) { Text("退出软件", fontSize = 15.sp, fontWeight = FontWeight.Medium) }
+    Spacer(modifier = Modifier.height(32.dp))
+}
+
+/**
+ * 设置页两个说明弹窗（上下文配置 / 默认模型）。
+ */
+@Composable
+private fun SettingsHelpDialogs(
+    showModelHelp: Boolean,
+    onDismissModelHelp: () -> Unit,
+    showDefaultModelsHelp: Boolean,
+    onDismissDefaultModelsHelp: () -> Unit
+) {
+    if (showModelHelp) {
+        GuideDialog(
+            title = "上下文配置说明",
+            blocks = listOf(
+                "压缩阈值" to "上下文窗口按每个模型的设置（模型右侧「设置」按钮）；自动压缩按当前模型窗口 × 阈值计算，默认 80%。",
+                "最大输出 tokens" to "开关关闭时使用模型网关自己的默认上限（不发送 max_tokens）；打开后使用下方填写的值（含思维链与工具调用参数）。写大文件易被截断，自定义时建议不小于 $DEFAULT_MAX_TOKENS。",
+                "压缩摘要输出上限" to "压缩上下文时生成摘要的单次上限，与最大输出相互独立，默认 $DEFAULT_COMPACTION_MAX_TOKENS，摘要较短一般够用。",
+                "历史层清理" to "单会话最多保留的压缩层数，默认 $DEFAULT_COMPACTION_KEEP_LAYERS 层。超出后最老一层连同折叠原文永久删除，不可恢复。"
+            ),
+            onDismiss = onDismissModelHelp
+        )
+    }
+    if (showDefaultModelsHelp) {
+        GuideDialog(
+            title = "默认模型说明",
+            blocks = listOf(
+                "专用模型" to "为特定用途指定专用模型；识图/压缩/起标题未指定时跟随当前聊天模型，生图模型需支持图像输出且必须单独指定。",
+                "知识提炼" to "每轮对话结束后由提炼模型抽取经验，存进知识库供以后查询；可设置每几轮提炼一次。",
+                "自动朗读" to "AI 每条回复落地后自动念出来；用语音提问的那一轮始终朗读。",
+                "出站脱敏" to "发给模型前把密钥、手机号、身份证、银行卡换成占位符，回复再还原成原文。"
+            ),
+            onDismiss = onDismissDefaultModelsHelp
+        )
+    }
+}
+
+/**
+ * 上下文配置卡：压缩阈值、最大输出 tokens、压缩摘要上限、历史层清理。
+ */
+@Composable
+private fun ContextConfigCard(
+    compactUseDefault: Boolean,
+    onCompactUseDefaultChange: (Boolean) -> Unit,
+    contextRatio: Float,
+    onContextRatioChange: (Float) -> Unit,
+    maxTokensCustom: Boolean,
+    onMaxTokensCustomChange: (Boolean) -> Unit,
+    maxTokensInput: String,
+    onMaxTokensInputChange: (String) -> Unit,
+    compactionMaxTokensInput: String,
+    onCompactionMaxTokensInputChange: (String) -> Unit,
+    compactionKeepLayersInput: String,
+    onCompactionKeepLayersInputChange: (String) -> Unit
+) {
+    SettingsCard {
+        // 跟随默认开关 = 80% 阈值（与 ChatRepository 工具循环、ViewModel 事后自动压缩同口径）；
+        // 关闭后才露出手动滑块 50%~95%
+        SettingsToggleRow("使用默认阈值", "按上下文窗口 80% 触发压缩", compactUseDefault) { onCompactUseDefaultChange(it) }
+        if (!compactUseDefault) {
+            CompactionThresholdSlider(contextRatio) { onContextRatioChange(it) }
+        }
+        Spacer(modifier = Modifier.height(12.dp))
+        HorizontalDivider(color = Border.copy(alpha = 0.5f), thickness = 0.5.dp)
+        Spacer(modifier = Modifier.height(12.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("最大输出 tokens", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+            Switch(
+                checked = maxTokensCustom, onCheckedChange = { onMaxTokensCustomChange(it) },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                    checkedTrackColor = Accent,
+                    uncheckedThumbColor = TextSecondary,
+                    uncheckedTrackColor = Border
+                )
+            )
+        }
+        if (maxTokensCustom) {
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+                value = maxTokensInput,
+                onValueChange = { onMaxTokensInputChange(it.filter { c -> c.isDigit() }.take(7)) },
+                modifier = Modifier.fillMaxWidth(), singleLine = true,
+                label = { Text("最大输出 tokens", color = TextSecondary) },
+                placeholder = { Text("默认 $DEFAULT_MAX_TOKENS", color = TextSecondary.copy(alpha = 0.5f)) },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+                colors = tfColors(), shape = RoundedCornerShape(12.dp)
+            )
+        }
+        Spacer(modifier = Modifier.height(12.dp))
+        Text("压缩摘要输出上限", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+        Spacer(modifier = Modifier.height(8.dp))
+        OutlinedTextField(
+            value = compactionMaxTokensInput,
+            onValueChange = { onCompactionMaxTokensInputChange(it.filter { c -> c.isDigit() }.take(7)) },
+            modifier = Modifier.fillMaxWidth(), singleLine = true,
+            label = { Text("压缩摘要输出上限", color = TextSecondary) },
+            placeholder = { Text("默认 $DEFAULT_COMPACTION_MAX_TOKENS", color = TextSecondary.copy(alpha = 0.5f)) },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+            colors = tfColors(), shape = RoundedCornerShape(12.dp)
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Text("上下文历史层清理", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
+        Spacer(modifier = Modifier.height(8.dp))
+        OutlinedTextField(
+            value = compactionKeepLayersInput,
+            onValueChange = { onCompactionKeepLayersInputChange(it.filter { c -> c.isDigit() }.take(3)) },
+            modifier = Modifier.fillMaxWidth(), singleLine = true,
+            label = { Text("上下文历史层清理", color = TextSecondary) },
+            placeholder = { Text("默认 $DEFAULT_COMPACTION_KEEP_LAYERS", color = TextSecondary.copy(alpha = 0.5f)) },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+            colors = tfColors(), shape = RoundedCornerShape(12.dp)
+        )
+    }
 }
 
 /**
@@ -4381,10 +4522,6 @@ private fun VoiceSettingsSection(
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text("自动朗读", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-            Text(
-                "AI 每条回复落地后自动念出来；用语音提问的那一轮始终朗读",
-                fontSize = 11.sp, color = TextSecondary
-            )
         }
         Switch(
             checked = voiceAutoSpeak, onCheckedChange = onVoiceAutoSpeakChange,
@@ -4418,10 +4555,6 @@ private fun PrivacySettingsSection(
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text("出站脱敏", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = TextPrimary)
-            Text(
-                "发给模型前把密钥、手机号、身份证、银行卡换成占位符，回复再还原成原文",
-                fontSize = 11.sp, color = TextSecondary
-            )
         }
         Switch(
             checked = maskOutbound, onCheckedChange = onMaskOutboundChange,

@@ -4,13 +4,14 @@ import androidx.room.Database
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
 
-@Database(entities = [MessageEntity::class, ConversationEntity::class, LlmCallRecordEntity::class, AIProviderEntity::class, TaskEntity::class], version = 25, exportSchema = false)
+@Database(entities = [MessageEntity::class, ConversationEntity::class, LlmCallRecordEntity::class, AIProviderEntity::class, TaskEntity::class, RoleEntity::class], version = 26, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
     abstract fun conversationDao(): ConversationDao
     abstract fun llmCallRecordDao(): LlmCallRecordDao
     abstract fun aiProviderDao(): AIProviderDao
     abstract fun taskDao(): TaskDao
+    abstract fun roleDao(): RoleDao
 
     /**
      * 备份恢复：单事务写入会话 + 消息 + 调用记录。

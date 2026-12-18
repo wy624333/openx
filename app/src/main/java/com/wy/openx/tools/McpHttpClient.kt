@@ -30,9 +30,12 @@ class McpHttpClient {
     }
 
     private val gson = Gson()
+    // 超时按偏好设置「MCP 请求超时」逐次施加（0 = 不限制）；读/写不设基础超时以免提前杀掉长超时，
+    // 但连接阶段保留 15 秒：连不通应当快速失败，而不是在「不限制」下挂满整段预算。
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(300, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .writeTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
     private val idCounter = AtomicLong(0)
@@ -40,8 +43,8 @@ class McpHttpClient {
 
     fun listTools(config: McpServerConfig): String = request(config, "tools/list", emptyMap())
 
-    fun callTool(config: McpServerConfig, tool: String, toolArgs: Map<String, Any>): String =
-        request(config, "tools/call", mapOf("name" to tool, "arguments" to toolArgs))
+    fun callTool(config: McpServerConfig, tool: String, toolArgs: Map<String, Any>, timeoutSec: Int = 0): String =
+        request(config, "tools/call", mapOf("name" to tool, "arguments" to toolArgs), timeoutSec)
 
     /** 断开与服务器的会话（清理 session id）。 */
     fun close(name: String) {
@@ -52,7 +55,7 @@ class McpHttpClient {
         sessionIds.clear()
     }
 
-    private fun request(config: McpServerConfig, method: String, params: Map<String, Any>): String {
+    private fun request(config: McpServerConfig, method: String, params: Map<String, Any>, timeoutSec: Int = 0): String {
         val endpoint = config.url ?: return "{\"error\":{\"message\":\"MCP server '${config.name}' 缺少 url\"}}"
         val id = idCounter.incrementAndGet()
         val bodyJson = gson.toJson(mapOf(
@@ -63,7 +66,12 @@ class McpHttpClient {
 
         try {
             val httpReq = buildRequest(config, endpoint, bodyJson)
-            client.newCall(httpReq).execute().use { resp ->
+            // 未显式指定时取偏好设置「MCP 请求超时」；0 = 不限制
+            val limitSec = if (timeoutSec > 0) timeoutSec
+                else AppContextHolder.currentSettings?.mcpRequestTimeoutSec?.coerceIn(0, 3600) ?: 60
+            val call = client.newCall(httpReq)
+            if (limitSec > 0) call.timeout().timeout(limitSec * 1000L, TimeUnit.MILLISECONDS)
+            call.execute().use { resp ->
                 resp.header("Mcp-Session-Id")?.let {
                     if (it.isNotBlank()) sessionIds[config.name] = it
                 }

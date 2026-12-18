@@ -14,6 +14,14 @@ internal object AppContextHolder {
     @Volatile
     var currentProvider: AIProviderConfig? = null
     /**
+     * 当前角色（全局单角色）的身份正文，由 MainViewModel 在角色/选中项变化时推送。
+     *
+     * 仓库层在组装系统提示词时读它——那里拿不到 UI 状态，也不能异步访问 Room，
+     * 所以由上层解析好字符串推过来，口径与 [currentSettings] 一致。空串 = 不注入。
+     */
+    @Volatile
+    var currentRoleIdentity: String = ""
+    /**
      * 全部提供商快照（MainViewModel 在 Provider Flow 变化时更新）。仓库层查询专用模型
      * （识图/压缩/起标题）需要按 id 查找任意提供商，但不能异步访问 Repository。
      */

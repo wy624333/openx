@@ -45,7 +45,7 @@ class McpBridgeManager {
             "jsonrpc" to "2.0", "id" to id,
             "method" to "tools/list", "params" to emptyMap<String, Any>()
         )
-        return sendRequest(config, request, 30)
+        return sendRequest(config, request, defaultTimeoutSec())
     }
 
     fun callTool(config: McpServerConfig, tool: String, toolArgs: Map<String, Any>, timeout: Int): String {
@@ -55,7 +55,17 @@ class McpBridgeManager {
             "method" to "tools/call",
             "params" to mapOf("name" to tool, "arguments" to toolArgs)
         )
-        return sendRequest(config, request, timeout)
+        return sendRequest(config, request, effectiveTimeoutSec(timeout))
+    }
+
+    /** 偏好设置「MCP 请求超时」（秒）；0 = 不限制。 */
+    private fun defaultTimeoutSec(): Int =
+        AppContextHolder.currentSettings?.mcpRequestTimeoutSec?.coerceIn(0, 3600) ?: 60
+
+    /** stdio 最低 120 秒；传 0 表示未指定，改取偏好设置（其中的 0 = 不限制保持 0）。 */
+    private fun effectiveTimeoutSec(timeoutSec: Int): Int {
+        val base = if (timeoutSec > 0) timeoutSec else defaultTimeoutSec()
+        return if (base <= 0) 0 else maxOf(120, base)
     }
 
     private fun nextId(config: McpServerConfig): Int {
@@ -75,18 +85,17 @@ class McpBridgeManager {
                 session.lastUsed = System.currentTimeMillis()
 
                 val startAt = System.currentTimeMillis()
-                val deadline = startAt + timeoutSec * 1000L
-                // 看门狗：即使 readLine 因半行数据阻塞，超时后 destroy 进程使流 EOF 解除阻塞
+                val deadline = if (timeoutSec > 0) startAt + timeoutSec * 1000L else Long.MAX_VALUE
+                // 看门狗：即使 readLine 因半行数据阻塞，超时后 destroy 进程使流 EOF 解除阻塞；0 = 不限制不启
                 var done = false
                 val fired = java.util.concurrent.atomic.AtomicBoolean(false)
-                val watchdog = Thread {
+                val watchdog = if (timeoutSec > 0) Thread {
                     val wait = deadline - System.currentTimeMillis()
                     if (wait > 0) {
                         try { Thread.sleep(wait) } catch (_: InterruptedException) {}
                     }
                     if (!done && fired.compareAndSet(false, true)) { try { session.process.destroy() } catch (_: Exception) {} }
-                }.apply { isDaemon = true; name = "mcp-watchdog-${config.name}" }
-                watchdog.start()
+                }.apply { isDaemon = true; name = "mcp-watchdog-${config.name}" }.also { it.start() } else null
 
                 try {
                     val responseLines = mutableListOf<String>()
@@ -124,6 +133,7 @@ class McpBridgeManager {
                     return raw
                 } finally {
                     done = true
+                    watchdog?.interrupt()
                 }
             }
         } catch (e: IOException) {

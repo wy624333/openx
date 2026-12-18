@@ -21,8 +21,8 @@ android {
         // 数据目录里的文件，PRoot 容器二进制将无法运行（同 Termux/AiCode 的取舍）。
         // 代价：不能上 Google Play，走内部分发。
         targetSdk = 28
-        versionCode = 110
-        versionName = "2.10.7"
+        versionCode = 111
+        versionName = "2.10.8"
         buildConfigField("Long", "BUILD_TIME", "${System.currentTimeMillis()}L")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
@@ -60,6 +60,9 @@ android {
     // KTS 按顺序求值，这个位置的 create("release") 会让 buildTypes 里的 getByName 找不到。
 
     lint {
+        // lintVitalAnalyzeRelease 在本工程的超大 Kotlin 文件上 15 分钟以上都跑不完，
+        // 它与 packageRelease 并行，导致 APK 早产完而 assembleRelease 迟迟不结束。
+        checkReleaseBuilds = false
         // targetSdk 28 是刻意的：Android 10+ 的 W^X/SELinux 禁止执行 App 可写目录里的二进制，
         // proot 容器依赖这个降级才能跑。ExpiredTargetSdkVersion 是上架 Google Play 的要求，
         // 与本项目（侧载、不上架）无关，不关掉会让 assembleRelease 末尾恒定失败。

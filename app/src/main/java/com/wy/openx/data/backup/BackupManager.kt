@@ -18,6 +18,7 @@ import com.wy.openx.data.local.ConversationEntity
 import com.wy.openx.data.local.DatabaseProvider
 import com.wy.openx.data.local.LlmCallRecordEntity
 import com.wy.openx.data.local.MessageEntity
+import com.wy.openx.data.local.RoleEntity
 import com.wy.openx.data.model.AppSettings
 import com.wy.openx.data.model.ApiPreset
 import com.wy.openx.data.store.MemoryStore
@@ -122,6 +123,7 @@ data class InspectOutcome(
 /** 备份段 id 常量。 */
 object BackupSections {
     const val SETTINGS = "settings"
+    const val ROLES = "roles"
     const val PROVIDERS = "providers"
     const val MODEL_METADATA = "model_metadata"
     const val CONVERSATIONS = "conversations"
@@ -151,6 +153,7 @@ object BackupSectionCatalog {
 
     val entries: List<Entry> = listOf(
         Entry(BackupSections.SETTINGS, "设置与 API 预设"),
+        Entry(BackupSections.ROLES, "角色"),
         Entry(BackupSections.PROVIDERS, "提供商配置"),
         Entry(BackupSections.MODEL_METADATA, "模型能力与窗口配置"),
         Entry(BackupSections.CONVERSATIONS, "会话与聊天记录"),
@@ -220,6 +223,7 @@ class BackupManager(
         private const val DATA_PREFIX = "data/"
         private const val FILES_PREFIX = "files/"
         private const val FILE_SETTINGS = "settings.json"
+        private const val FILE_ROLES = "roles.json"
         private const val FILE_PROVIDERS = "providers.json"
         private const val FILE_CONVERSATIONS = "conversations.json"
         private const val FILE_MCP = "mcp.json"
@@ -253,7 +257,7 @@ class BackupManager(
 
         /** [export] 里显式登记进清单的段 id（不含 [fileSections] 那批）。 */
         private val registeredSectionIds = setOf(
-            BackupSections.SETTINGS, BackupSections.PROVIDERS, BackupSections.CONVERSATIONS,
+            BackupSections.SETTINGS, BackupSections.ROLES, BackupSections.PROVIDERS, BackupSections.CONVERSATIONS,
             BackupSections.MCP, BackupSections.MODEL_METADATA, BackupSections.SKILLS,
             BackupSections.WORKFLOWS, BackupSections.BUILTIN_MCP, BackupSections.TERMINAL,
             BackupSections.CONTAINER, BackupSections.REMOTE
@@ -342,6 +346,34 @@ class BackupManager(
                     }
                     putText(zip, DATA_PREFIX + FILE_SETTINGS, gson.toJson(settingsObj))
                     sections += BackupSectionInfo(BackupSections.SETTINGS, "设置与 API 预设", presets.size)
+                }
+                // 未勾选的段整块跳过：不读数据、不写 zip、不进清单
+                if (want(BackupSections.ROLES)) {
+                    // ── 角色 ──
+                    // 头像图片是私有目录里的本地文件，直接写盘路径换机/还原后不一定有效，
+                    // 这里把图片转成 base64 内联进角色 JSON（随该条目一起搬到新设备）。
+                    val roles = db.roleDao().getAllOnce()
+                    val arr = JsonArray()
+                    roles.forEach { role ->
+                        val o = gson.toJsonTree(role).asJsonObject
+                        if (role.avatarKind == "IMAGE" && role.avatarValue.isNotBlank()) {
+                            val avatarFile = File(role.avatarValue)
+                            if (avatarFile.isFile) {
+                                runCatching {
+                                    o.addProperty(
+                                        "avatarData",
+                                        android.util.Base64.encodeToString(avatarFile.readBytes(), android.util.Base64.NO_WRAP)
+                                    )
+                                }
+                            }
+                        }
+                        arr.add(o)
+                    }
+                    putText(
+                        zip, DATA_PREFIX + FILE_ROLES,
+                        gson.toJson(JsonObject().apply { add("roles", arr) })
+                    )
+                    sections += BackupSectionInfo(BackupSections.ROLES, "角色", roles.size)
                 }
                 // 未勾选的段整块跳过：不读数据、不写 zip、不进清单
                 if (want(BackupSections.PROVIDERS)) {
@@ -717,6 +749,57 @@ class BackupManager(
                                 )
                             }
                         }
+                    }
+                }
+            }
+
+            // ── 角色 ──
+            if (BackupSections.ROLES in present) {
+                val f = File(tmp, DATA_PREFIX + FILE_ROLES)
+                if (f.isFile) {
+                    val obj = runCatching { JsonParser.parseString(f.readText()).asJsonObject }.getOrNull()
+                    val arr = obj?.getAsJsonArray("roles") ?: JsonArray()
+                    val incoming = mutableListOf<RoleEntity>()
+                    arr.forEach { el ->
+                        val o = runCatching { el.asJsonObject }.getOrNull() ?: return@forEach
+                        // avatarData 是备份内联的图片：取出后从对象里移除，再按普通字段解析。
+                        val avatarData = runCatching { o.remove("avatarData") }
+                            .getOrNull()?.takeUnless { it.isJsonNull }?.asString
+                        val role = runCatching { gson.fromJson(o, RoleEntity::class.java) }.getOrNull()
+                            ?: return@forEach
+                        val restoredRole = if (!avatarData.isNullOrBlank()) {
+                            runCatching {
+                                val dir = File(appContext.filesDir, "role_avatars").apply { mkdirs() }
+                                // 文件名用角色 id 定名：重复恢复同一份备份幂等覆盖，不堆磁盘。
+                                val file = File(dir, "avatar_${role.id}.jpg")
+                                file.writeBytes(android.util.Base64.decode(avatarData, android.util.Base64.DEFAULT))
+                                role.copy(avatarValue = file.absolutePath)
+                            }.getOrDefault(role)
+                        } else role
+                        incoming += restoredRole
+                    }
+                    if (incoming.isNotEmpty()) {
+                        if (overwrite) {
+                            // 覆盖前删掉现有角色的头像文件，避免旧图片成为孤儿占盘。
+                            val avatarDir = File(appContext.filesDir, "role_avatars")
+                            db.roleDao().getAllOnce().forEach { old ->
+                                if (old.avatarKind == "IMAGE" && old.avatarValue.isNotBlank()) {
+                                    runCatching {
+                                        val oldFile = File(old.avatarValue)
+                                        if (oldFile.parentFile?.canonicalPath == avatarDir.canonicalPath) oldFile.delete()
+                                    }
+                                }
+                            }
+                            db.roleDao().clearAll()
+                        }
+                        // 合并语义：同 id 覆盖、不同 id 追加（REPLACE 幂等）
+                        incoming.forEach { db.roleDao().upsert(it) }
+                        // 当前选中的角色若已不在表里，清空选中项，避免指向不存在的角色。
+                        val cur = settingsStore.settingsFlow.first()
+                        if (cur.currentRoleId.isNotBlank() && db.roleDao().getById(cur.currentRoleId) == null) {
+                            settingsStore.save(cur.copy(currentRoleId = ""))
+                        }
+                        restored += RestoredSection("角色", incoming.size, "个")
                     }
                 }
             }

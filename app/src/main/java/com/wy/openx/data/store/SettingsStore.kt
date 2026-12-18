@@ -27,9 +27,12 @@ class SettingsStore(private val context: Context) {
             apiKey = prefs[Keys.apiKey] ?: "",
             // 兜底值与 AppSettings.systemPrompt 的默认值保持一致（用户要求默认「通用助手」）
             systemPrompt = prefs[Keys.systemPrompt] ?: "你是一个聪明、有用的AI助手。",
+            currentRoleId = prefs[Keys.currentRoleId] ?: "",
             temperature = prefs[Keys.temperature] ?: 0.7f,
-            maxTokens = prefs[Keys.maxTokens] ?: "16384",
+            maxTokensCustom = prefs[Keys.maxTokensCustom] ?: false,
+            maxTokens = prefs[Keys.maxTokens] ?: "65536",
             compactionMaxTokens = prefs[Keys.compactionMaxTokens] ?: "4096",
+            compactionKeepLayers = prefs[Keys.compactionKeepLayers] ?: "10",
             enableStream = prefs[Keys.enableStream] ?: true,
             autoToolCall = prefs[Keys.autoToolCall] ?: true,
             parallelToolCalls = prefs[Keys.parallelToolCalls] ?: true,
@@ -100,6 +103,10 @@ class SettingsStore(private val context: Context) {
             modelGlobalMode = prefs[Keys.modelGlobalMode]
                 ?: prefs[Keys.modelSessionMode]?.let { !it }
                 ?: false,
+            firstByteTimeoutSec = (prefs[Keys.firstByteTimeoutSec] ?: 120).coerceIn(0, 86_400),
+            streamIdleTimeoutSec = (prefs[Keys.streamIdleTimeoutSec] ?: 300).coerceIn(0, 86_400),
+            maxNetworkRetries = (prefs[Keys.maxNetworkRetries] ?: 6).coerceIn(0, 20),
+            mcpRequestTimeoutSec = (prefs[Keys.mcpRequestTimeoutSec] ?: 60).coerceIn(0, 3600),
             autoArchiveDays = prefs[Keys.autoArchiveDays] ?: 0,
             restoreLastConversation = prefs[Keys.restoreLastConversation] ?: true,
             separateSendButton = prefs[Keys.separateSendButton] ?: false,
@@ -145,9 +152,12 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.baseUrl] = settings.baseUrl
             prefs[Keys.apiKey] = settings.apiKey
             prefs[Keys.systemPrompt] = settings.systemPrompt
+            prefs[Keys.currentRoleId] = settings.currentRoleId
             prefs[Keys.temperature] = settings.temperature
             prefs[Keys.maxTokens] = settings.maxTokens
+            prefs[Keys.maxTokensCustom] = settings.maxTokensCustom
             prefs[Keys.compactionMaxTokens] = settings.compactionMaxTokens
+            prefs[Keys.compactionKeepLayers] = settings.compactionKeepLayers
             prefs[Keys.enableStream] = settings.enableStream
             prefs[Keys.autoToolCall] = settings.autoToolCall
             prefs[Keys.parallelToolCalls] = settings.parallelToolCalls
@@ -199,6 +209,10 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.toolPermissionGlobalMode] = settings.toolPermissionGlobalMode
             prefs[Keys.reasoningEffortGlobalMode] = settings.reasoningEffortGlobalMode
             prefs[Keys.modelGlobalMode] = settings.modelGlobalMode
+            prefs[Keys.firstByteTimeoutSec] = settings.firstByteTimeoutSec.coerceIn(0, 86_400)
+            prefs[Keys.streamIdleTimeoutSec] = settings.streamIdleTimeoutSec.coerceIn(0, 86_400)
+            prefs[Keys.maxNetworkRetries] = settings.maxNetworkRetries.coerceIn(0, 20)
+            prefs[Keys.mcpRequestTimeoutSec] = settings.mcpRequestTimeoutSec.coerceIn(0, 3600)
             prefs[Keys.autoArchiveDays] = settings.autoArchiveDays
             prefs[Keys.restoreLastConversation] = settings.restoreLastConversation
             prefs[Keys.separateSendButton] = settings.separateSendButton
@@ -260,9 +274,12 @@ class SettingsStore(private val context: Context) {
         val baseUrl = stringPreferencesKey("base_url")
         val apiKey = stringPreferencesKey("api_key")
         val systemPrompt = stringPreferencesKey("system_prompt")
+        val currentRoleId = stringPreferencesKey("current_role_id")
         val temperature = floatPreferencesKey("temperature")
         val maxTokens = stringPreferencesKey("max_tokens")
+        val maxTokensCustom = booleanPreferencesKey("max_tokens_custom")
         val compactionMaxTokens = stringPreferencesKey("compaction_max_tokens")
+        val compactionKeepLayers = stringPreferencesKey("compaction_keep_layers")
         val enableStream = booleanPreferencesKey("enable_stream")
         val autoToolCall = booleanPreferencesKey("auto_tool_call")
         val parallelToolCalls = booleanPreferencesKey("parallel_tool_calls")
@@ -317,6 +334,10 @@ class SettingsStore(private val context: Context) {
         // 模型选择的「全局模式」开关（默认开=全局）。旧键 model_session_mode 仅用于读取迁移，不再写入。
         val modelGlobalMode = booleanPreferencesKey("model_global_mode")
         val modelSessionMode = booleanPreferencesKey("model_session_mode")
+        val firstByteTimeoutSec = intPreferencesKey("first_byte_timeout_sec")
+        val streamIdleTimeoutSec = intPreferencesKey("stream_idle_timeout_sec")
+        val maxNetworkRetries = intPreferencesKey("max_network_retries")
+        val mcpRequestTimeoutSec = intPreferencesKey("mcp_request_timeout_sec")
         val autoArchiveDays = intPreferencesKey("auto_archive_days")
         val restoreLastConversation = booleanPreferencesKey("restore_last_conversation")
         val separateSendButton = booleanPreferencesKey("separate_send_button")

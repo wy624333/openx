@@ -31,6 +31,8 @@ sealed class AppScreen {
     data object StorageUsage : AppScreen()
     /** 设置 → 提示词：内置 AI 行为规则的查看 / 编辑 / 启停。 */
     data object Prompts : AppScreen()
+    /** 设置 → 角色：全局单角色的管理（新建 / 编辑 / 删除 / 选用）。 */
+    data object Roles : AppScreen()
     /** 设置 → 关于 → 版本：关于页（原版本弹窗改为子页）。 */
     data object About : AppScreen()
 }

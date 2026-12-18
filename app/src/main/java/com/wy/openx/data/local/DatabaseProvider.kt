@@ -254,6 +254,23 @@ object DatabaseProvider {
         db.execSQL("ALTER TABLE conversations ADD COLUMN fastMode INTEGER NOT NULL DEFAULT 0")
     }
 
+    /** 25 → 26：角色表。全局单角色，当前选中的角色 id 存在设置里而非表里。 */
+    private val MIGRATION_25_26 = Migration(25, 26) { db ->
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `roles` (" +
+                    "`id` TEXT NOT NULL, " +
+                    "`name` TEXT NOT NULL, " +
+                    "`description` TEXT NOT NULL, " +
+                    "`identityPrompt` TEXT NOT NULL, " +
+                    "`avatarKind` TEXT NOT NULL, " +
+                    "`avatarValue` TEXT NOT NULL, " +
+                    "`sortOrder` INTEGER NOT NULL, " +
+                    "`createdAt` INTEGER NOT NULL, " +
+                    "`updatedAt` INTEGER NOT NULL, " +
+                    "PRIMARY KEY(`id`))"
+        )
+    }
+
 
     fun get(context: Context): AppDatabase {
         return instance ?: synchronized(this) {
@@ -262,7 +279,7 @@ object DatabaseProvider {
                 AppDatabase::class.java,
                 "agent_console.db"
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26)
                 // 不再使用 fallbackToDestructiveMigration：
                 // 缺失迁移时应显式报错而非静默清空用户全部聊天记录。
                 // 新增 schema 时必须补写 Migration，否则升级将崩溃（可感知、可修复）。

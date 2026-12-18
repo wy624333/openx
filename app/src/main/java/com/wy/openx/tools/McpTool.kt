@@ -47,7 +47,10 @@ class McpTool : AgentTool {
                         "description" to "Server 启动参数（空格分隔，add_server 可选）",
                         "default" to ""
                     ),
-                    "timeout" to mapOf("type" to "integer", "description" to "调用超时秒数（默认 60）", "default" to 60)
+                    "timeout" to mapOf(
+                        "type" to "integer",
+                        "description" to "调用超时秒数（不传则用偏好设置「MCP 请求超时」，默认 60；0 = 不限制）"
+                    )
                 ),
                 "required" to listOf("action")
             )
@@ -75,7 +78,7 @@ class McpTool : AgentTool {
                 val toolName = args["tool"] as? String ?: return@withContext "错误：未指定 tool"
                 @Suppress("UNCHECKED_CAST")
                 val toolArgs = args["args"] as? Map<String, Any> ?: emptyMap()
-                val timeout = ((args["timeout"] as? Double)?.toInt())?.coerceIn(1, 300) ?: 60
+                val timeout = ((args["timeout"] as? Double)?.toInt())?.coerceIn(0, 3600) ?: 0
                 val config = store.load().find { it.name == serverName && it.enabled }
                     ?: return@withContext "错误：未找到已启用的 Server「$serverName」"
                 mcpClient.callTool(config, toolName, toolArgs, timeout)
