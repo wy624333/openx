@@ -44,7 +44,14 @@ val BUILTIN_SLASH_COMMANDS: List<SlashCommandSpec> = listOf(
     SlashCommandSpec("/terminal", "打开内置终端", listOf("/终端")),
     SlashCommandSpec("/mcp", "管理 MCP 服务"),
     SlashCommandSpec("/plugins", "管理插件", listOf("/插件")),
-    SlashCommandSpec("/usage", "查看今日与累计用量、预估费用")
+    SlashCommandSpec("/usage", "查看今日与累计用量、预估费用"),
+    SlashCommandSpec(
+        "/goal",
+        "设定持续目标并自主循环推进（/goal clear 清除、/goal pause 暂停、/goal resume 继续）",
+        listOf("/目标"),
+        // 不进快捷面板：该命令必须带目标文本，点击即执行只会落到空目标的回显分支。
+        acceptsArgs = true
+    )
 )
 
 /** 别名 → 主命令名；未命中返回 null（可能是技能名或未知命令）。 */

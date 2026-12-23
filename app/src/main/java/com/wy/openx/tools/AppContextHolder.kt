@@ -59,6 +59,45 @@ internal object AppContextHolder {
     }
 
     /**
+     * 持续模式：模型已通过 goal_complete 宣告目标达成的会话。
+     *
+     * 工具在仓库层的工具循环里执行，而「要不要续跑」由 VM 在循环外判定，
+     * 两者唯一的交集就是这份共享标记。按会话分槽，避免 A 会话的完成信号误停 B 的续跑。
+     */
+    private val goalCompleted = java.util.concurrent.ConcurrentHashMap<Long, Boolean>()
+    fun markGoalComplete(conversationId: Long) { goalCompleted[conversationId] = true }
+    /** 取走并清除（一次性消费）：本轮用掉后不留下，否则下一轮会误以为已完而不续跑。 */
+    fun consumeGoalComplete(conversationId: Long): Boolean = goalCompleted.remove(conversationId) == true
+    fun clearGoalComplete(conversationId: Long) { goalCompleted.remove(conversationId) }
+
+    /**
+     * `/goal` 自主循环：模型通过 goalStatus 工具给出的结论（"complete" / "blocked"）。
+     *
+     * 与 [goalCompleted] 分存：那是「持续模式」的结束信号，这是「目标」的，
+     * 两者同时开启时各自消费自己的标记，不会互相误停。
+     * 存 blocked 而不只是 complete：受阻原因要回传给 UI 写成系统消息给用户看。
+     */
+    private val goalSignals = java.util.concurrent.ConcurrentHashMap<Long, Pair<String, String>>()
+    fun markGoalSignal(conversationId: Long, action: String, reason: String) {
+        goalSignals[conversationId] = action to reason
+    }
+    /** 取走并清除，返回 (action, reason)。 */
+    fun consumeGoalSignal(conversationId: Long): Pair<String, String>? = goalSignals.remove(conversationId)
+    fun clearGoalSignal(conversationId: Long) { goalSignals.remove(conversationId) }
+
+    /**
+     * 本会话是否有进行中的 ACTIVE 目标。由 MainViewModel 在目标状态变化时推送
+     *（口径同 [currentRoleIdentity]：工具层拿不到 UI 状态，也不能异步访 Room）。
+     *
+     * 工具靠它拒绝「凭空结束一个不存在的循环」；同时 `goal_status` 仅在 true 时下发。
+     */
+    private val activeGoalConversations = java.util.concurrent.ConcurrentHashMap<Long, Boolean>()
+    fun setActiveGoal(conversationId: Long, active: Boolean) {
+        if (active) activeGoalConversations[conversationId] = true else activeGoalConversations.remove(conversationId)
+    }
+    fun hasActiveGoal(conversationId: Long): Boolean = activeGoalConversations[conversationId] == true
+
+    /**
      * 随协程上下文下传的「本轮会话 id」元素。MainViewModel 在发起请求的协程上注入，
      * UserQuestionTool 据此把自己的提问归到正确会话——不能读全局 `currentConversationId`
      *（那是「当下前台」，并发时后台会话的 ask_user 会记到前台会话名下）。

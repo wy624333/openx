@@ -118,6 +118,8 @@ import kotlinx.coroutines.delay
 @Composable
 fun ProviderEditorScreen(
     initialProvider: AIProviderConfig?,
+    /** 新建时由「添加供应商」抽屉选定的预设（仅 initialProvider == null 时生效）；null 表示自定义。 */
+    preset: ProviderPreset? = null,
     onNavigateBack: () -> Unit,
     onSave: (AIProviderConfig) -> Unit,
     // 模型拉取/测试/元数据（由 MainViewModel 提供）
@@ -143,7 +145,7 @@ fun ProviderEditorScreen(
     /** 进场从磁盘加载已保存的自定义模型元数据（能力/窗口）。 */
     onLoadCustomMetadata: () -> Unit = {},
 ) {
-    var name by remember { mutableStateOf(initialProvider?.name ?: "") }
+    var name by remember { mutableStateOf(initialProvider?.name ?: preset?.name.orEmpty()) }
     var apiKey by remember { mutableStateOf(initialProvider?.apiKey ?: "") }
     var apiKeyVisible by remember { mutableStateOf(false) }
     var multiKeyEnabled by remember { mutableStateOf(initialProvider?.multiKeyEnabled ?: false) }
@@ -151,7 +153,7 @@ fun ProviderEditorScreen(
     var keyRotationStrategy by remember { mutableStateOf(initialProvider?.keyRotationStrategy ?: KeyRotationStrategy.SEQUENTIAL) }
     var keyFailoverThreshold by remember { mutableStateOf(initialProvider?.keyFailoverThreshold ?: 2) }
     var keyCooldownMinutes by remember { mutableStateOf(initialProvider?.keyCooldownMinutes ?: 5) }
-    var baseUrl by remember { mutableStateOf(initialProvider?.baseUrl ?: "") }
+    var baseUrl by remember { mutableStateOf(initialProvider?.baseUrl ?: preset?.baseUrl.orEmpty()) }
     var useFullUrl by remember { mutableStateOf(initialProvider?.useFullUrl ?: false) }
     var useResponseApi by remember { mutableStateOf(initialProvider?.useResponseApi ?: false) }
     var openaiChatCacheKey by remember { mutableStateOf(initialProvider?.openaiChatCacheKey ?: false) }
@@ -163,9 +165,7 @@ fun ProviderEditorScreen(
     }
     var showHeadersSheet by remember { mutableStateOf(false) }
     var isEnabled by remember { mutableStateOf(initialProvider?.isEnabled ?: true) }
-    // 新增时的默认类型：用枚举第一项 OPENAI，使「类型列表首项 == 默认值」，避免
-    // 列表第一个是 OpenAI、默认却选中中间的 SiliconFlow 造成困惑。
-    var type by remember { mutableStateOf(initialProvider?.type ?: ProviderType.OPENAI) }
+    var type by remember { mutableStateOf(initialProvider?.type?.let(::upstreamFormatOf) ?: preset?.type ?: ProviderType.OPENAI) }
     var proxyEnabled by remember { mutableStateOf(initialProvider?.proxyEnabled ?: false) }
     var proxyType by remember { mutableStateOf(initialProvider?.proxyType ?: ProxyType.HTTP) }
     var proxyHost by remember { mutableStateOf(initialProvider?.proxyHost ?: "") }
@@ -661,9 +661,9 @@ fun ProviderEditorScreen(
                 )
                 SettingsDivider()
                 SettingsRow(
-                    title = "供应商类型",
+                    title = "上游格式",
                     onClick = { showTypeSheet = true },
-                    subtitle = type.name,
+                    subtitle = type.displayName,
                     trailing = { Text("›", color = Border, fontSize = 16.sp) }
                 )
             }
@@ -1163,6 +1163,30 @@ private fun formatTokenLimit(tokens: Int): String = when {
 
 private fun String.trimDecimal(): String = replace(Regex("(\\.\\d)\\d+"), "$1").removeSuffix(".0")
 
+// 配置页「上游格式」可选项：只保留三种上游协议格式。
+// DeepSeek/Anthropic 原厂以外的各家品牌预设统一在「添加供应商」抽屉里选。
+internal val PRIMARY_PROVIDER_TYPES = listOf(
+    ProviderType.OPENAI, ProviderType.ANTHROPIC, ProviderType.GEMINI
+)
+
+/** 把任意 ProviderType 归一到三种上游格式：品牌类枚举（DeepSeek、Kimi 等）都走 OpenAI 兼容协议。 */
+internal fun upstreamFormatOf(type: ProviderType): ProviderType = when (type) {
+    ProviderType.ANTHROPIC -> ProviderType.ANTHROPIC
+    ProviderType.GEMINI -> ProviderType.GEMINI
+    else -> ProviderType.OPENAI
+}
+
+/**
+ * 「添加供应商」抽屉的预设项：选中后进入编辑页。
+ * [name]/[baseUrl] 为空表示不预填（自定义供应商）；品牌预设则带上名称与默认端点。
+ * [type] 是上游格式（仅 OPENAI/ANTHROPIC/GEMINI），不是品牌名。
+ */
+data class ProviderPreset(
+    val name: String,
+    val type: ProviderType,
+    val baseUrl: String
+)
+
 // ===== 类型选择 =====
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1176,9 +1200,10 @@ private fun ProviderTypeSelectionSheet(
     val maxListHeight = (configuration.screenHeightDp * 0.6f).dp
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = Panel) {
         Column(modifier = Modifier.fillMaxWidth().padding(bottom = 20.dp)) {
-            Text("选择类型", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+            Text("选择上游格式", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
             LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = maxListHeight)) {
-                items(ProviderType.entries.toList()) { t ->
+                // 配置页内只保留三种主流协议；DeepSeek 等其余预设改在「添加供应商」抽屉里选。
+                items(PRIMARY_PROVIDER_TYPES) { t ->
                     val isSelected = t == selected
                     Row(
                         modifier = Modifier.fillMaxWidth().clickable { onDismiss(); onSelected(t) }.padding(horizontal = 16.dp, vertical = 12.dp),

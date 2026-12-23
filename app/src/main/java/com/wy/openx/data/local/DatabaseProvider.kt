@@ -271,6 +271,24 @@ object DatabaseProvider {
         )
     }
 
+    /** 26 → 27：会话级「持续模式」开关（默认关，与改造前行为一致）。 */
+    private val MIGRATION_26_27 = Migration(26, 27) { db ->
+        db.execSQL("ALTER TABLE conversations ADD COLUMN persistentMode INTEGER NOT NULL DEFAULT 0")
+    }
+
+    /**
+     * 27 → 28：会话级持续目标（`/goal`）。
+     *
+     * goal/goalStatus 可空（NULL = 未设定）；计数列必须 NOT NULL DEFAULT，
+     * 否则 Room 读非空 Kotlin 字段时会拿到 null 而抛异常。
+     */
+    private val MIGRATION_27_28 = Migration(27, 28) { db ->
+        db.execSQL("ALTER TABLE conversations ADD COLUMN `goal` TEXT")
+        db.execSQL("ALTER TABLE conversations ADD COLUMN `goalStatus` TEXT")
+        db.execSQL("ALTER TABLE conversations ADD COLUMN `goalTurnCount` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE conversations ADD COLUMN `goalTokensUsed` INTEGER NOT NULL DEFAULT 0")
+    }
+
 
     fun get(context: Context): AppDatabase {
         return instance ?: synchronized(this) {
@@ -279,7 +297,7 @@ object DatabaseProvider {
                 AppDatabase::class.java,
                 "agent_console.db"
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26, MIGRATION_26_27, MIGRATION_27_28)
                 // 不再使用 fallbackToDestructiveMigration：
                 // 缺失迁移时应显式报错而非静默清空用户全部聊天记录。
                 // 新增 schema 时必须补写 Migration，否则升级将崩溃（可感知、可修复）。

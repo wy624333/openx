@@ -110,11 +110,15 @@ class PluginStore(context: Context) {
     fun load(): List<InstalledPlugin> {
         val disabled = disabledIds()
         val dirs = pluginsRoot.listFiles { f -> f.isDirectory } ?: return emptyList()
-        return dirs.mapNotNull { dir ->
+        // 同一 id 可能出现在多个目录（内置插件被移除后旧目录残留、或重复导入），
+        // 而管理页用 manifest.id 当 LazyColumn 的 key —— 不去重会直接崩溃。
+        // 去重规则：有错误信息的优先（让用户看到问题），否则取修改时间较新的目录。
+        val byId = LinkedHashMap<String, InstalledPlugin>()
+        for (dir in dirs) {
             val manifestFile = File(dir, MANIFEST_FILE)
-            if (!manifestFile.isFile) return@mapNotNull null
+            if (!manifestFile.isFile) continue
             val manifest = runCatching { parseManifest(manifestFile.readText()) }.getOrNull()
-            if (manifest == null || manifest.id.isBlank()) {
+            val plugin = if (manifest == null || manifest.id.isBlank()) {
                 // 清单坏了也要显示出来，否则用户只会看到"插件莫名消失"
                 InstalledPlugin(
                     manifest = PluginManifest(id = dir.name, name = dir.name),
@@ -129,7 +133,16 @@ class PluginStore(context: Context) {
                     enabled = manifest.id.lowercase(Locale.ROOT) !in disabled
                 )
             }
-        }.sortedBy { it.manifest.name.lowercase(Locale.ROOT) }
+            val existing = byId[plugin.manifest.id]
+            if (existing == null ||
+                (plugin.error != null && existing.error == null) ||
+                (plugin.error == existing.error &&
+                    File(plugin.dirPath).lastModified() > File(existing.dirPath).lastModified())
+            ) {
+                byId[plugin.manifest.id] = plugin
+            }
+        }
+        return byId.values.sortedBy { it.manifest.name.lowercase(Locale.ROOT) }
     }
 
     /**

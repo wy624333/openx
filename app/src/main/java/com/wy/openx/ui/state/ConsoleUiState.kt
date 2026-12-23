@@ -23,6 +23,18 @@ import com.wy.openx.data.log.LogEntry
 enum class SessionBadge { IDLE, RUNNING, WAITING, DONE }
 
 /**
+ * 会话持续目标（`/goal`）给 UI 用的展示数据。
+ *
+ * 只放卡片要显示的三项；token 预算进度不进 UI：它只在超限时以系统消息告知，
+ * 常驻卡片再挂一个数字会把目标文本挤掉。
+ */
+data class SessionGoalUi(
+    val text: String,
+    val status: com.wy.openx.data.model.GoalStatus,
+    val turnCount: Int
+)
+
+/**
  * 一段思考的计时（见 [ConsoleUiState.thinkingSegments]）。
  *
  * @property startAt 该段开始的绝对时间戳（epoch millis）。VM 在**这段思考首次产出内容时**记录。
@@ -129,6 +141,13 @@ data class ConsoleUiState(
     val reasoningEffort: String = "default",
     /** 当前会话的快速模式开关（会话级，无全局默认）。仅 OpenAI 类型提供商可用。 */
     val fastMode: Boolean = false,
+    /** 当前会话的持续模式开关（会话级，无全局默认）：任务未完则自动续跑下一轮。 */
+    val persistentMode: Boolean = false,
+    /**
+     * 当前会话的持续目标（`/goal`）展示数据；null = 未设定目标。
+     * 驱动输入框上方的目标卡片（文本 + 状态 + 轮数 + 暂停/恢复/清除）。
+     */
+    val goalUi: SessionGoalUi? = null,
     /**
      * 当前会话**生效**的提供商 id / 模型名（= 会话选择 ?? 全局当前）。
      *

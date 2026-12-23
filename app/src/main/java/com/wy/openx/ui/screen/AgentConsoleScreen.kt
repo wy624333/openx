@@ -63,6 +63,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.ime
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.AllInclusive
+import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Cached
 import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.ui.graphics.asImageBitmap
@@ -304,6 +306,7 @@ import com.wy.openx.data.model.ChatMessageModel
 import com.wy.openx.data.model.lastSettledOrNull
 import com.wy.openx.data.model.sortedForDisplay
 import com.wy.openx.data.model.ApiPreset
+import com.wy.openx.data.model.GoalStatus
 import com.wy.openx.data.model.MessageRole
 import com.wy.openx.data.model.PendingToolCallInfo
 import com.wy.openx.data.model.QuestionInfo
@@ -313,6 +316,7 @@ import com.wy.openx.ui.state.ConsoleUiState
 import com.wy.openx.ui.command.BUILTIN_SLASH_COMMANDS
 import com.wy.openx.ui.command.canonicalBuiltinCommand
 import com.wy.openx.ui.state.SessionBadge
+import com.wy.openx.ui.state.SessionGoalUi
 import com.wy.openx.ui.state.ThinkingTiming
 import com.wy.openx.ui.theme.Accent
 import com.wy.openx.ui.theme.BgPrimary
@@ -503,6 +507,11 @@ fun AgentConsoleScreen(
     /** 是否展示快速模式开关：`service_tier` 是 OpenAI 专有参数，其它厂商不显示。 */
     fastModeAvailable: Boolean = false,
     onSetFastMode: (Boolean) -> Unit = {},
+    /** 本会话的持续模式开关：任务未完则自动续跑下一轮。与思考强度、快速模式正交。 */
+    persistentMode: Boolean = false,
+    onSetPersistentMode: (Boolean) -> Unit = {},
+    /** 目标卡片的动作按钮："pause" / "resume" / "clear"，与手输 `/goal ...` 同一实现。 */
+    onGoalAction: (String) -> Unit = {},
     projects: List<String> = emptyList(),
     currentProject: String = "",
     onCreateProject: (String) -> Unit = {},
@@ -1297,6 +1306,8 @@ fun AgentConsoleScreen(
                 fastMode = fastMode,
                 fastModeAvailable = fastModeAvailable,
                 onSetFastMode = onSetFastMode,
+                persistentMode = persistentMode,
+                onSetPersistentMode = onSetPersistentMode,
                 projects = projects,
                 currentProject = currentProject,
                 onCreateProject = onCreateProject,
@@ -1339,6 +1350,9 @@ fun AgentConsoleScreen(
             // 需求9b：悬浮顶栏的实测高度（px）。顶栏高度改动后消息区让位自动跟随，
             // 不必再同步修改写死的 contentPadding 数字。
             var topBarHeightPx by remember { mutableIntStateOf(0) }
+            // 竖屏思考胶囊叠在消息区底部时实测的高度（px）：用来给 LazyColumn 留出底部让位，
+            // 末条消息不会被胶囊永久压住。
+            var thinkingPillHeightPx by remember { mutableIntStateOf(0) }
             val density = LocalDensity.current
             // 顶栏/输入框悬浮宽度（**相对右栏**，不是相对全屏）：左栏可见时右侧留出一段
             // 空隙透出下方滚动的消息，左栏折叠后聊天页全屏则占满。
@@ -1349,6 +1363,21 @@ fun AgentConsoleScreen(
             val barOverlayWidth = if (showHistoryPane) 0.8f else 1f
             val focusManager = LocalFocusManager.current
             val isSendingNow = rememberUpdatedState(uiState.isSending)
+
+            // 竖屏思考胶囊出现/消失或高度变化会改变消息区底部让位；自动贴底开启时重新钉到底部，
+            // 否则末条消息停在胶囊下方被压住（原有贴底循环的容差判据抓不到这种位移）。
+            LaunchedEffect(uiState.isSending || uiState.isCompacting, thinkingPillHeightPx) {
+                if (isLandscape || !(uiState.isSending || uiState.isCompacting)) return@LaunchedEffect
+                if (!uiState.settings.autoScroll) return@LaunchedEffect
+                if (scrollState.userPulledUp) return@LaunchedEffect
+                val lastIndex = listState.layoutInfo.totalItemsCount - 1
+                if (lastIndex >= 0) {
+                    programmaticScroll = true
+                    listState.scrollToItem(lastIndex, Int.MAX_VALUE)
+                    withFrameNanos { }
+                    programmaticScroll = false
+                }
+            }
             Box(modifier = Modifier.fillMaxSize().weight(1f).onReadDragStart {
                 // 流式期间用户只要往下拖（回看上文）就立刻停掉外层贴底，
                 // 不等 firstVisibleItem 变化，避免手指刚按下那一两帧被自动跟随拽回底部。
@@ -1374,6 +1403,8 @@ fun AgentConsoleScreen(
                             else 8.dp,
                             bottom = if (isLandscape)
                                 with(density) { floatingInputHeightPx.toDp() } + 8.dp
+                            else if (uiState.isSending || uiState.isCompacting)
+                                with(density) { thinkingPillHeightPx.toDp() } + 8.dp
                             else 8.dp
                         ),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -1725,14 +1756,6 @@ ThinkingBlock(
                                 .onSizeChanged { floatingInputHeightPx = it.height }
                         ) {
                             Column(modifier = Modifier.fillMaxWidth()) {
-                                // 请求失败错误卡片：输入框上方，折叠+复制，直到下次发送清空。
-                                if (uiState.lastRequestError != null) {
-                                    RequestErrorCard(
-                                        message = uiState.lastRequestError.orEmpty(),
-                                        compact = true,
-                                        modifier = Modifier.padding(bottom = 6.dp)
-                                    )
-                                }
                                 if (uiState.isSending || uiState.isCompacting) {
                                     ClaudeThinkingIndicator(
                                         toolName = currentToolName,
@@ -1741,13 +1764,53 @@ ThinkingBlock(
                                         reconnectMax = uiState.reconnectMax,
                                         startedAt = uiState.thinkingStartedAt,
                                         compacting = uiState.isCompacting,
-                                        compact = true
+                                        compact = true,
+                                        modifier = if (uiState.lastRequestError != null || uiState.goalUi != null)
+                                            Modifier.padding(bottom = 6.dp) else Modifier
+                                    )
+                                }
+                                // 请求失败错误卡片：输入框上方，折叠+复制，直到下次发送清空。
+                                if (uiState.lastRequestError != null) {
+                                    RequestErrorCard(
+                                        message = uiState.lastRequestError.orEmpty(),
+                                        compact = true,
+                                        modifier = Modifier.padding(bottom = 6.dp)
+                                    )
+                                }
+                                // 目标卡片：有 /goal 时常驻，横屏悬浮层同样要显示。
+                                uiState.goalUi?.let {
+                                    GoalBannerRow(
+                                        goal = it,
+                                        compact = true,
+                                        onGoalAction = onGoalAction,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
                                     )
                                 }
                                 InputArea(Modifier)
                             }
                         }
                     }
+                }
+
+                // 竖屏思考胶囊叠在消息区底部（与横屏同层）：消息可继续滚到它下面透出。
+                // 原先胶囊是消息区之后的 Column 子项，消息视口止于胶囊上沿，
+                // 胶囊再透明背后也只有页面底色，看不到任何消息（用户反馈「滑动不显示、不够透」）。
+                if (!isLandscape && (uiState.isSending || uiState.isCompacting)) {
+                    ClaudeThinkingIndicator(
+                        toolName = currentToolName,
+                        reconnecting = uiState.reconnecting,
+                        reconnectAttempt = uiState.reconnectAttempt,
+                        reconnectMax = uiState.reconnectMax,
+                        startedAt = uiState.thinkingStartedAt,
+                        compacting = uiState.isCompacting,
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .then(
+                                if (uiState.lastRequestError != null || uiState.goalUi != null)
+                                    Modifier.padding(bottom = 6.dp) else Modifier
+                            )
+                            .onSizeChanged { thinkingPillHeightPx = it.height }
+                    )
                 }
             }
 
@@ -1773,21 +1836,21 @@ ThinkingBlock(
             // false，若只看 isSending 用户就看不到「正在压缩上下文」的提示。
             // 竖屏：思考条留在流式布局（输入框上方）。横屏：改由下方悬浮层承载（否则落在消息 Box 之下、
             // 显示到聊天页左下角），故这里加 !isLandscape 限定。
+            // 竖屏：思考胶囊已叠进消息区底部（见上方消息 Box 内）。
             if (!isLandscape && uiState.lastRequestError != null) {
                 RequestErrorCard(
                     message = uiState.lastRequestError.orEmpty(),
                     modifier = Modifier.padding(bottom = 6.dp)
                 )
             }
-            if (!isLandscape && (uiState.isSending || uiState.isCompacting)) {
-                ClaudeThinkingIndicator(
-                    toolName = currentToolName,
-                    reconnecting = uiState.reconnecting,
-                    reconnectAttempt = uiState.reconnectAttempt,
-                    reconnectMax = uiState.reconnectMax,
-                    startedAt = uiState.thinkingStartedAt,
-                    compacting = uiState.isCompacting
-                )
+            if (!isLandscape) {
+                uiState.goalUi?.let {
+                    GoalBannerRow(
+                        goal = it,
+                        onGoalAction = onGoalAction,
+                        modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp)
+                    )
+                }
             }
 
             // 聊天里点「文件:行号」链接打开的文件：定位到目标行。
@@ -2418,6 +2481,9 @@ private fun ClaudeBottomBar(
     fastMode: Boolean = false,
     fastModeAvailable: Boolean = false,
     onSetFastMode: (Boolean) -> Unit = {},
+    /** 见 [AgentConsoleScreen] 同名参数。 */
+    persistentMode: Boolean = false,
+    onSetPersistentMode: (Boolean) -> Unit = {},
     projects: List<String> = emptyList(),
     currentProject: String = "",
     onCreateProject: (String) -> Unit = {},
@@ -3133,6 +3199,16 @@ Surface(
                     )
                     HorizontalDivider(color = Border, modifier = Modifier.padding(top = 8.dp))
                 }
+                // 持续模式：与快速模式并排的固定开关行（同属「本轮怎么跑」的运行参数）。
+                // 不限厂商：续跑完全由本地状态机实现，不依赖任何供应商参数。
+                ModeSheetRow(
+                    active = persistentMode,
+                    icon = { Icon(Icons.Default.AllInclusive, contentDescription = null, tint = if (persistentMode) Accent else TextPrimary, modifier = Modifier.size(18.dp)) },
+                    title = "持续模式",
+                    subtitle = "任务未完就自动接着跑，直到完成或跑满轮数上限",
+                    onClick = { onSetPersistentMode(!persistentMode) }
+                )
+                HorizontalDivider(color = Border, modifier = Modifier.padding(top = 8.dp))
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -4994,6 +5070,93 @@ private val THINKING_DOT_COLORS = listOf(
 )
 
 /**
+ * 会话持续目标（`/goal`）的常驻卡片：置于输入框上方，显示目标文本、状态与已用轮数，
+ * 并提供暂停/恢复/清除。
+ *
+ * 为什么要有常驻卡片而不只靠系统消息：自主循环可能连跑几十轮，聊天会被工具输出刷满，
+ * 用户回头找不到「现在到底在干什么、跑到第几轮、怎么停」。卡片常驻输入框上方，
+ * 任何时候抬眼就能看到，且停掉循环不必去敲命令。
+ */
+@Composable
+private fun GoalBannerRow(
+    goal: SessionGoalUi,
+    compact: Boolean = false,
+    onGoalAction: (String) -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    val label = when (goal.status) {
+        GoalStatus.ACTIVE -> "进行中"
+        GoalStatus.PAUSED -> "已暂停"
+        GoalStatus.COMPLETED -> "已达成"
+        GoalStatus.BLOCKED -> "受阻"
+        GoalStatus.EXHAUSTED -> "预算耗尽"
+    }
+    val accent = when (goal.status) {
+        GoalStatus.ACTIVE -> Accent
+        GoalStatus.COMPLETED -> Success
+        GoalStatus.BLOCKED, GoalStatus.EXHAUSTED -> Danger
+        GoalStatus.PAUSED -> TextSecondary
+    }
+    val titleSize = if (compact) 12.sp else 13.sp
+    val subSize = if (compact) 11.sp else 12.sp
+    var expanded by remember { mutableStateOf(false) }
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = accent.copy(alpha = 0.07f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.32f))
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.Flag, contentDescription = null, tint = accent, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(label, fontSize = titleSize, fontWeight = FontWeight.SemiBold, color = accent)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "第 ${goal.turnCount} 轮",
+                    fontSize = subSize,
+                    color = TextSecondary
+                )
+                Spacer(Modifier.width(8.dp))
+                // 目标文本：默认一行，点开看全文（目标可能写得很长）。
+                Text(
+                    goal.text,
+                    fontSize = subSize,
+                    color = TextPrimary,
+                    maxLines = if (expanded) 12 else 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { expanded = !expanded }
+                )
+                if (goal.status == GoalStatus.ACTIVE) {
+                    BannerAction("暂停") { onGoalAction("pause") }
+                } else {
+                    BannerAction("继续") { onGoalAction("resume") }
+                }
+                BannerAction("清除") { onGoalAction("clear") }
+            }
+        }
+    }
+}
+
+/** 卡片右侧的小文字按钮（不用 Material Button：卡片本身只有一行高，按钮要够紧凑）。 */
+@Composable
+private fun BannerAction(text: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .padding(start = 4.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 6.dp, vertical = 3.dp)
+    ) {
+        Text(text, fontSize = 11.sp, color = TextSecondary)
+    }
+}
+
+/**
  * 请求失败错误卡片。
  * 折叠一行：⚠ 请求失败 + 复制 + 展开箭头；点开显示完整错误文本（最高 160dp 可滚动）。
  * 纯 UI 状态，不落库、不发模型；显示在输入框上方，直到下一次发送清空。
@@ -5092,7 +5255,8 @@ private fun ClaudeThinkingIndicator(
     reconnectMax: Int = 0,
     startedAt: Long = 0L,
     compacting: Boolean = false,
-    compact: Boolean = false
+    compact: Boolean = false,
+    modifier: Modifier = Modifier
 ) {
     // 横屏悬浮态（compact=true）与竖屏统一收紧胶囊上下内边距（用户反馈上下偏宽）；字体仍分档。
     val padH = if (compact) 12.dp else 16.dp
@@ -5141,12 +5305,15 @@ private fun ClaudeThinkingIndicator(
         // compact（横屏悬浮态）：思考条与输入框同属一列，左边缘需对齐输入框卡片——
         // 输入框 Surface 自身有 padding(start = 12.dp)，故这里补同样的 12dp 缩进。
         // 竖屏 compact=false：维持原样（贴流式列左边缘），零回归。
-        modifier = Modifier.fillMaxWidth().then(if (compact) Modifier.padding(start = 12.dp) else Modifier),
+        modifier = modifier.fillMaxWidth().then(if (compact) Modifier.padding(start = 12.dp) else Modifier),
         horizontalAlignment = Alignment.Start
     ) {
         Surface(
             shape = RoundedCornerShape(20.dp),
-            color = Panel.copy(alpha = 0.5f)
+            // 半透明 + 细描边：叠在消息之上仍能隐约透出滚动内容，同时保留胶囊轮廓。
+            // 0.16 太透、0.5 又近似不透明，取中间偏实的 0.38。
+            color = Panel.copy(alpha = 0.38f),
+            border = BorderStroke(1.dp, Border.copy(alpha = 0.35f))
         ) {
             if (compacting) {
                 Row(
@@ -5160,7 +5327,7 @@ private fun ClaudeThinkingIndicator(
                         Spacer(modifier = Modifier.width(8.dp))
                         AnimatedContent(targetState = elapsed, transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(300)) }, label = "elapsed") { e ->
                             val txt = if (e < 60) "${e}秒" else "${e / 60}分${e % 60}秒"
-                            Text(txt, color = TextSecondary.copy(alpha = 0.4f), fontSize = elapsedSize)
+                            Text(txt, color = TextPrimary, fontSize = elapsedSize)
                         }
                     }
                 }
@@ -5176,7 +5343,7 @@ private fun ClaudeThinkingIndicator(
                         Spacer(modifier = Modifier.width(8.dp))
                         AnimatedContent(targetState = elapsed, transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(300)) }, label = "elapsed") { e ->
                             val txt = if (e < 60) "${e}秒" else "${e / 60}分${e % 60}秒"
-                            Text(txt, color = TextSecondary.copy(alpha = 0.4f), fontSize = elapsedSize)
+                            Text(txt, color = TextPrimary, fontSize = elapsedSize)
                         }
                     }
                 }
@@ -5188,7 +5355,7 @@ private fun ClaudeThinkingIndicator(
                     Text(
                         // 重连提示带次数：AI 在等网络重试，明示「第 N/M 次」让用户知道还在努力。
                         if (reconnecting) "重连中 (第 $reconnectAttempt/$reconnectMax 次)" else "AI 正在思考",
-                        color = if (reconnecting) Accent else TextSecondary.copy(alpha = 0.6f),
+                        color = if (reconnecting) Accent else TextSecondary,
                         fontSize = mainSize
                     )
                     Spacer(modifier = Modifier.width(6.dp))
@@ -5219,7 +5386,7 @@ private fun ClaudeThinkingIndicator(
                         Spacer(modifier = Modifier.width(10.dp))
                         AnimatedContent(targetState = elapsed, transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(300)) }, label = "elapsed") { e ->
                             val txt = if (e < 60) "${e}秒" else "${e / 60}分${e % 60}秒"
-                            Text(txt, color = TextSecondary.copy(alpha = 0.4f), fontSize = elapsedSize)
+                            Text(txt, color = TextPrimary, fontSize = elapsedSize)
                         }
                     }
                 }

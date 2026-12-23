@@ -88,6 +88,39 @@ interface ConversationDao {
     @Query("UPDATE conversations SET fastMode = :enabled WHERE id = :id")
     suspend fun updateFastMode(id: Long, enabled: Boolean)
 
+    /** 写本会话的持续模式开关（见 [ConversationEntity.persistentMode]）。 */
+    @Query("UPDATE conversations SET persistentMode = :enabled WHERE id = :id")
+    suspend fun updatePersistentMode(id: Long, enabled: Boolean)
+
+    /**
+     * 设定/覆盖/清除目标。
+     *
+     * 起始轮数由调用方给定而不是「置 0 后再自增」：两条 UPDATE 并发时顺序不保证，
+     * 自增先跑就会被随后的置 0 抹掉，预算少计一轮。
+     */
+    @Query(
+        "UPDATE conversations SET goal = :goal, goalStatus = :status, " +
+            "goalTurnCount = :startTurn, goalTokensUsed = 0 WHERE id = :id"
+    )
+    suspend fun updateGoal(id: Long, goal: String?, status: String?, startTurn: Int)
+
+    /** 只改目标状态（pause / resume / complete / blocked / exhausted）。 */
+    @Query("UPDATE conversations SET goalStatus = :status WHERE id = :id")
+    suspend fun updateGoalStatus(id: Long, status: String?)
+
+    /** 续跑一轮：累加已用轮数。 */
+    @Query("UPDATE conversations SET goalTurnCount = goalTurnCount + 1 WHERE id = :id")
+    suspend fun incrementGoalTurn(id: Long)
+
+    /**
+     * 累加本目标已用 token。
+     *
+     * 与 [incrementGoalTurn] 分开：token 每轮都要记（无论最终是否续跑），
+     * 轮数只在真的起了一轮续跑时才加——两者时机不同，合在一起会记多。
+     */
+    @Query("UPDATE conversations SET goalTokensUsed = goalTokensUsed + :tokens WHERE id = :id")
+    suspend fun addGoalTokens(id: Long, tokens: Int)
+
     /**
      * 自动归档：把「未归档 且 最近活跃时间早于 cutoff」的会话批量标记为已归档，返回影响行数。
      *

@@ -74,6 +74,32 @@ class ConversationRepository(private val dao: ConversationDao) {
         dao.updateFastMode(id, enabled)
     }
 
+    suspend fun setPersistentMode(id: Long, enabled: Boolean) {
+        if (id <= 0L) return
+        dao.updatePersistentMode(id, enabled)
+    }
+
+    /** 设定/覆盖目标（status 传 ACTIVE）或传 null 清除；startTurn 为该目标的起始轮数。 */
+    suspend fun setGoal(id: Long, goal: String?, status: String?, startTurn: Int = 0) {
+        if (id <= 0L) return
+        dao.updateGoal(id, goal, status, startTurn)
+    }
+
+    suspend fun setGoalStatus(id: Long, status: String?) {
+        if (id <= 0L) return
+        dao.updateGoalStatus(id, status)
+    }
+
+    suspend fun incrementGoalTurn(id: Long) {
+        if (id <= 0L) return
+        dao.incrementGoalTurn(id)
+    }
+
+    suspend fun addGoalTokens(id: Long, tokens: Int) {
+        if (id <= 0L) return
+        dao.addGoalTokens(id, tokens)
+    }
+
     suspend fun setPinned(id: Long, pinned: Boolean) {
         dao.updatePinned(id, pinned)
     }

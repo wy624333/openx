@@ -114,6 +114,8 @@ class ToolRegistry(private val context: Context) {
         register(SkillTool("skill_load"))
         register(SubAgentTool())
         register(UserQuestionTool())
+        register(GoalCompleteTool())
+        register(GoalStatusTool())
         register(GitTool())
         register(ScaffoldTool())
         register(BatchReplaceTool())
@@ -152,6 +154,8 @@ class ToolRegistry(private val context: Context) {
         enableWebSearch: Boolean = true,
         enableFileTools: Boolean = true,
         enableMultiAgent: Boolean = false,
+        enablePersistentMode: Boolean = false,
+        goalActive: Boolean = false,
         agentMode: String = "build",
         permissionMode: String = "allow"
     ): List<ToolDef> = toolSnapshot().filter { tool ->
@@ -168,6 +172,11 @@ class ToolRegistry(private val context: Context) {
             "web_search", "web_fetch" -> enableWebSearch
             "file_analyzer", "file_manager" -> enableFileTools
             "subagent_dispatch" -> enableMultiAgent
+            // 持续模式未开启时根本不下发：模型无从误调，也不白占 schema token。
+            "goal_complete" -> enablePersistentMode
+            // 目标工具只在会话有 ACTIVE 目标时下发：没有目标时它无意义，
+            // 且会让模型误以为自己身处自主循环。
+            "goal_status" -> goalActive
             else -> true
         }
     }.map { tool ->
@@ -181,6 +190,16 @@ class ToolRegistry(private val context: Context) {
     }
 
     fun hasTools(): Boolean = tools.isNotEmpty()
+
+    /**
+     * 本注册表里已注册的工具名集合（仅诊断与自检用）。
+     *
+     * 持续模式靠 [getApiTools] 的 `enablePersistentMode` 决定是否下发 `goal_complete`，
+     * 一旦调用点漏传该参数，模型会看到提示词里要求调、列表里却不存在的工具，
+     * 只能回复「没有这个工具」。用这个方法在测试里把这条链路钉住。
+     */
+    fun registeredToolNames(): Set<String> =
+        toolSnapshot().map { it.definition.function.name.removePrefix("functions.").trim() }.toSet()
 
     /**
      * 该工具是否属于「写文件/执行命令」类——即权限档为「弹窗确认」时需要弹窗询问的类别。

@@ -1,6 +1,7 @@
 package com.wy.openx.ui.viewmodel
 
 import com.wy.openx.data.model.ChatMessageModel
+import com.wy.openx.data.model.GoalStatus
 import com.wy.openx.data.model.PendingToolCallInfo
 import com.wy.openx.data.model.PendingPermissionEval
 import com.wy.openx.data.model.QuestionInfo
@@ -8,6 +9,7 @@ import com.wy.openx.data.model.TaskItem
 import com.wy.openx.ui.state.ChatAttachment
 import com.wy.openx.ui.state.ConsoleUiState
 import com.wy.openx.ui.state.SessionBadge
+import com.wy.openx.ui.state.SessionGoalUi
 import com.wy.openx.ui.state.ThinkingTiming
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
@@ -281,6 +283,43 @@ class SessionSlot(val conversationId: Long) {
     var fastMode: Boolean = false
 
     /**
+     * 本会话的持续模式开关。真源在 Room（conversations.persistentMode），这里只是内存镜像。
+     * 与快速模式一样没有全局默认可跟——默认就是关。
+     */
+    var persistentMode: Boolean = false
+
+    /**
+     * 会话持续目标（`/goal`）。真源在 Room，这里是内存镜像。
+     * [goalStatus] 为 null 表示未设定目标。
+     */
+    var goal: String? = null
+    var goalStatus: com.wy.openx.data.model.GoalStatus? = null
+    var goalTurnCount: Int = 0
+    var goalTokensUsed: Int = 0
+
+    /**
+     * 目标循环的连续无进展轮数（本轮未调用任何工具）。
+     *
+     * 不持久化：它只是「本轮 vs 上一轮」的短期记忆，重启后从 0 重算不会造成错误行为
+     * （最多多跑一轮）。放 Room 反而要为一个临时计数器加一列。
+     */
+    var goalEmptyTurns: Int = 0
+
+    /**
+     * 本轮（一次 sendMessage，含其内部全部工具循环）调用的工具次数。
+     *
+     * 持续模式靠它判断「模型是不是已经无事可做」：一轮以**纯文本**收尾（一个工具都没调）
+     * 就是模型自己收尾的信号，再续跑也只会让它把「已完成」再说一遍。
+     */
+    var turnToolCalls: Int = 0
+
+    /**
+     * 本轮持续模式的已续跑轮数。用户发新消息时归零，每自动续跑一轮 +1。
+     * 仅存活于内存：重启后从 0 重新计，本会话不会因为重启就瞬间「跑满上限」。
+     */
+    var persistentRound: Int = 0
+
+    /**
      * 本会话显式选定的提供商 id（「模型选择模式」开关开启时才有值）；
      * null = 跟随全局当前提供商。真源在 Room（conversations.providerId），这里只是它的内存镜像。
      */
@@ -413,6 +452,9 @@ class SessionSlot(val conversationId: Long) {
         toolPermissionMode = toolPermissionModeOverride ?: base.settings.toolPermissionMode,
         reasoningEffort = reasoningEffortOverride ?: base.settings.reasoningEffort,
         fastMode = fastMode,
+        persistentMode = persistentMode,
+        // 目标卡片：未设定目标时为 null，卡片不渲染。
+        goalUi = goal?.takeIf { it.isNotBlank() }?.let { SessionGoalUi(it, goalStatus ?: GoalStatus.ACTIVE, goalTurnCount) },
         // 模型选择同理：没选过就跟随全局（base.settings 那份是当前生效的提供商/模型）。
         // 注意这两个字段是**展示用派生值**，syncFromUi 不搬。
         //

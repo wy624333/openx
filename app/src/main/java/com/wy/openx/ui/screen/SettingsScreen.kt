@@ -86,6 +86,8 @@ import com.wy.openx.data.model.AppSettings
 import com.wy.openx.data.model.ModelListFetcher
 import com.wy.openx.data.model.ModelMetaFetcher
 import com.wy.openx.data.model.ModelOption
+import com.wy.openx.data.model.ProviderType
+import com.wy.openx.data.model.defaultProviderBaseUrl
 import com.wy.openx.ui.theme.*
 import com.wy.openx.ui.viewmodel.PresetTestState
 import com.wy.openx.tools.SubAgentTimeoutInput
@@ -896,11 +898,30 @@ fun SettingsScreen(
     // 提供商列表左滑删除的组级协调状态（同组互斥）；pendingDeleteProvider 为待确认删除项。
     val providerSwipeGroup = com.wy.openx.ui.component.rememberSlidableGroupState()
     var pendingDeleteProvider by remember { mutableStateOf<com.wy.openx.data.model.AIProviderConfig?>(null) }
+    // 「添加供应商」抽屉：选自定义 / 上游格式 / 品牌预设后再进编辑页。
+    var showAddProviderSheet by remember { mutableStateOf(false) }
+    var providerPreset by remember { mutableStateOf<ProviderPreset?>(null) }
+
+    // 「添加供应商」抽屉作为底部弹层叠在当前页上（不提前 return）：
+    // 若像编辑页那样提前返回跳过本页后续 remember/内容，关闭时整页要重新挂载，
+    // 会看到「关弹窗后 API 设置页空白几秒」。
+    if (showAddProviderSheet) {
+        AddProviderSheet(
+            onDismiss = { showAddProviderSheet = false },
+            onSelect = { p ->
+                showAddProviderSheet = false
+                editingProvider = null
+                providerPreset = p
+                showProviderEditor = true
+            }
+        )
+    }
 
     if (showProviderEditor) {
         ProviderEditorScreen(
             initialProvider = editingProvider,
-            onNavigateBack = { showProviderEditor = false; editingProvider = null },
+            preset = providerPreset,
+            onNavigateBack = { showProviderEditor = false; editingProvider = null; providerPreset = null },
             onSave = onSaveProvider,
             fetchLoading = providerFetchLoading,
             fetchModels = providerFetchModels,
@@ -1122,7 +1143,7 @@ fun SettingsScreen(
             if (openSection == "api") {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    onClick = { editingProvider = null; showProviderEditor = true },
+                    onClick = { editingProvider = null; showAddProviderSheet = true },
                     shape = RoundedCornerShape(8.dp), color = Accent.copy(alpha = 0.15f)
                 ) {
                     Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -4653,6 +4674,141 @@ private fun GradleHeapSection(
             if (dragging) {
                 Text("松手后保存", fontSize = 11.sp, color = Accent)
             }
+        }
+    }
+}
+
+// ===== 添加供应商抽屉 =====
+// 品牌预设：沿用 OpenX 自己的品牌枚举，选中后预填名称 / 类型 / 默认端点。
+// 顺序参照 AiCode 的 providers.json（DeepSeek、xAI、Qwen、智谱、Kimi、MiniMax…）。
+private val BRAND_PROVIDER_PRESETS: List<ProviderPreset> = listOf(
+    ProviderPreset("DeepSeek", ProviderType.OPENAI, defaultProviderBaseUrl(ProviderType.DEEPSEEK)),
+    ProviderPreset("xAI Grok", ProviderType.OPENAI, defaultProviderBaseUrl(ProviderType.GROK)),
+    ProviderPreset("通义千问 Qwen", ProviderType.OPENAI, defaultProviderBaseUrl(ProviderType.QWEN)),
+    ProviderPreset("智谱 GLM", ProviderType.OPENAI, defaultProviderBaseUrl(ProviderType.ZHIPU)),
+    ProviderPreset("Kimi", ProviderType.OPENAI, defaultProviderBaseUrl(ProviderType.MOONSHOT)),
+    ProviderPreset("MiniMax", ProviderType.OPENAI, defaultProviderBaseUrl(ProviderType.MINIMAX)),
+    ProviderPreset("豆包", ProviderType.OPENAI, defaultProviderBaseUrl(ProviderType.DOUBAO)),
+    ProviderPreset("腾讯混元", ProviderType.OPENAI, defaultProviderBaseUrl(ProviderType.HUNYUAN)),
+    ProviderPreset("SiliconFlow", ProviderType.OPENAI, defaultProviderBaseUrl(ProviderType.SILICONFLOW)),
+    ProviderPreset("OpenRouter", ProviderType.OPENAI, defaultProviderBaseUrl(ProviderType.OPENROUTER)),
+    ProviderPreset("Groq", ProviderType.OPENAI, defaultProviderBaseUrl(ProviderType.GROQ)),
+    ProviderPreset("Ollama", ProviderType.OPENAI, defaultProviderBaseUrl(ProviderType.OLLAMA)),
+    ProviderPreset("Perplexity", ProviderType.OPENAI, defaultProviderBaseUrl(ProviderType.PERPLEXITY)),
+    ProviderPreset("Mistral", ProviderType.OPENAI, defaultProviderBaseUrl(ProviderType.MISTRAL)),
+)
+
+// 自定义供应商：只落类型，不预填名称与链接地址。
+private val CUSTOM_PRESET = ProviderPreset("", ProviderType.OPENAI, "")
+
+/**
+ * 点击「添加提供商」后的底部抽屉（参考 AiCode 的添加供应商弹层）：
+ * 第一项「自定义供应商」（不预填任何内容）；其余为品牌预设（DeepSeek、Kimi、智谱等，
+ * 预填名称、类型与默认端点）。三种上游协议格式不进抽屉。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AddProviderSheet(
+    onDismiss: () -> Unit,
+    onSelect: (ProviderPreset?) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val maxListHeight =
+        (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.72f).dp
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Panel,
+        dragHandle = { HorizontalDivider(color = Border, modifier = Modifier.width(40.dp)) }
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(bottom = 20.dp)) {
+            Text(
+                "添加供应商",
+                fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextPrimary,
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                textAlign = TextAlign.Center
+            )
+            Text(
+                "选择预设后自动填好类型与默认地址，稍后补 API Key 即可",
+                fontSize = 12.sp, color = TextSecondary,
+                modifier = Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 10.dp),
+                textAlign = TextAlign.Center
+            )
+            LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = maxListHeight)) {
+                // 自定义供应商：不带任何预设，进编辑页后全部手填。
+                item(key = "__custom__") {
+                    AddProviderBottomRow(
+                        name = "自定义供应商",
+                        tag = "openai",
+                        detail = "自行填写地址与模型",
+                        onClick = { onSelect(CUSTOM_PRESET) }
+                    )
+                }
+                item(key = "__brand_header__") {
+                    AddProviderSectionLabel("品牌预设（预填默认地址）")
+                }
+                items(BRAND_PROVIDER_PRESETS, key = { "brand_${it.name}" }) { p ->
+                    AddProviderBottomRow(
+                        name = p.name,
+                        tag = p.type.name.lowercase(),
+                        detail = p.baseUrl.removePrefix("https://").removePrefix("http://").trimEnd('/'),
+                        onClick = { onSelect(p) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddProviderSectionLabel(text: String) {
+    Text(
+        text,
+        fontSize = 11.sp, color = TextSecondary, fontWeight = FontWeight.Medium,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp)
+    )
+}
+
+@Composable
+private fun AddProviderBottomRow(
+    name: String,
+    tag: String,
+    detail: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = BgPrimary,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            com.wy.openx.ui.component.ModelLogoIcon(modelName = name, size = 24.dp)
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                Spacer(modifier = Modifier.height(2.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        tag,
+                        fontSize = 10.sp, color = Accent,
+                        modifier = Modifier
+                            .background(Accent.copy(alpha = 0.12f), RoundedCornerShape(4.dp))
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        detail,
+                        fontSize = 11.sp, color = TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Text("›", color = TextSecondary, fontSize = 18.sp)
         }
     }
 }

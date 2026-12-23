@@ -21,6 +21,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.AllInclusive
+import androidx.compose.material.icons.outlined.Flag
 import androidx.compose.material.icons.outlined.Autorenew
 import androidx.compose.material.icons.outlined.Brightness6
 import androidx.compose.material.icons.outlined.ChevronRight
@@ -206,6 +208,42 @@ fun PreferencesScreen(
                     )
                 }
             )
+            RowDivider()
+
+            SettingsRow(
+                icon = Icons.Outlined.AllInclusive,
+                title = "持续模式最多轮数",
+                subtitle = if (settings.persistentMaxRounds > 0)
+                    "开启持续模式的会话最多自动续跑 ${settings.persistentMaxRounds} 轮，跑满即停"
+                else
+                    "0 = 不续跑，持续模式不生效",
+                onClick = { networkEdit = NetworkEdit.PersistentRounds },
+                trailing = { ValueTrailing("${settings.persistentMaxRounds} 轮") }
+            )
+            RowDivider()
+
+            SettingsRow(
+                icon = Icons.Outlined.Flag,
+                title = "目标循环最多轮数",
+                subtitle = if (settings.goalMaxTurns > 0)
+                    "/goal 自主循环最多推进 ${settings.goalMaxTurns} 轮，跑满即停"
+                else
+                    "0 = 不限轮数（仍受下方 token 预算约束）",
+                onClick = { networkEdit = NetworkEdit.GoalTurns },
+                trailing = { ValueTrailing(if (settings.goalMaxTurns > 0) "${settings.goalMaxTurns} 轮" else "不限") }
+            )
+            RowDivider()
+
+            SettingsRow(
+                icon = Icons.Outlined.DataUsage,
+                title = "目标循环 token 预算",
+                subtitle = if (settings.goalMaxTokens > 0)
+                    "单个目标累计消耗达 ${formatTokens(settings.goalMaxTokens.toLong())} token 即停"
+                else
+                    "0 = 不限 token（仅靠轮数与完成判定停止）",
+                onClick = { networkEdit = NetworkEdit.GoalTokens },
+                trailing = { ValueTrailing(if (settings.goalMaxTokens > 0) formatTokens(settings.goalMaxTokens.toLong()) else "不限") }
+            )
 
             Spacer(Modifier.height(22.dp))
 
@@ -335,11 +373,32 @@ fun PreferencesScreen(
                 onDismiss = { networkEdit = null },
                 onConfirm = { onUpdate(settings.copy(mcpRequestTimeoutSec = it)); networkEdit = null }
             )
+            NetworkEdit.GoalTurns -> NumberEditDialog(
+                title = "目标循环最多轮数", unit = "轮", initial = settings.goalMaxTurns, maxValue = 500,
+                hint = "用 /goal 设定目标后，AI 自主循环最多推进多少轮。模型宣告完成或受阻时会提前停止，" +
+                    "这个上限只兜住「一直判定不完」的情况。默认 50，0 = 不限轮数。",
+                onDismiss = { networkEdit = null },
+                onConfirm = { onUpdate(settings.copy(goalMaxTurns = it)); networkEdit = null }
+            )
+            NetworkEdit.GoalTokens -> NumberEditDialog(
+                title = "目标循环 token 预算", unit = "token", initial = settings.goalMaxTokens, maxValue = 100_000_000,
+                hint = "单个目标从设定起累计消耗（输入+输出）达到该值即停止自主循环。" +
+                    "轮数只控制次数，token 才是真实成本：单轮可能烧掉几万 token。默认 200 万，0 = 不限。",
+                onDismiss = { networkEdit = null },
+                onConfirm = { onUpdate(settings.copy(goalMaxTokens = it)); networkEdit = null }
+            )
+            NetworkEdit.PersistentRounds -> NumberEditDialog(
+                title = "持续模式最多轮数", unit = "轮", initial = settings.persistentMaxRounds, maxValue = 200,
+                hint = "开启持续模式的会话最多自动续跑多少轮。任务完成时模型会主动结束，不必等跑满；" +
+                    "这个上限只用来兜住「模型反复重试却始终不停」的情况。默认 20，0 = 不续跑。",
+                onDismiss = { networkEdit = null },
+                onConfirm = { onUpdate(settings.copy(persistentMaxRounds = it)); networkEdit = null }
+            )
         }
     }
 }
 
-private enum class NetworkEdit { FirstByte, StreamIdle, Retries, McpTimeout }
+private enum class NetworkEdit { FirstByte, StreamIdle, Retries, McpTimeout, PersistentRounds, GoalTurns, GoalTokens }
 
 @Composable
 private fun McpTimeoutRow(settings: AppSettings, onClick: () -> Unit) {

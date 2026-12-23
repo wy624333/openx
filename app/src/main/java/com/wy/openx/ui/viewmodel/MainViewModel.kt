@@ -36,6 +36,7 @@ import com.wy.openx.service.FloatingOverlayController
 import com.wy.openx.service.OverlaySession
 import com.wy.openx.service.OverlaySessionState
 import com.wy.openx.data.model.ConversationModel
+import com.wy.openx.data.model.GoalStatus
 import com.wy.openx.data.model.MessageRole
 import com.wy.openx.data.model.ModelMetaFetcher
 import com.wy.openx.data.model.PendingPermissionEval
@@ -689,6 +690,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 s.fastMode = c.fastMode
                 if (c.id == fg) foregroundChanged = true
             }
+            // 持续模式：双向同步（同快速模式）。
+            if (c.persistentMode != s.persistentMode) {
+                s.persistentMode = c.persistentMode
+                if (c.id == fg) foregroundChanged = true
+            }
+            // 目标：四字段一起比。它们由 /goal 与自主循环写 Room，Flow 回来时必须灌进槽位，
+            // 否则内存与库不一致，投影出来的目标卡片会停在旧状态。
+            if (c.goal != s.goal || c.goalStatus != s.goalStatus ||
+                c.goalTurnCount != s.goalTurnCount || c.goalTokensUsed != s.goalTokensUsed
+            ) {
+                s.goal = c.goal
+                s.goalStatus = c.goalStatus
+                s.goalTurnCount = c.goalTurnCount
+                s.goalTokensUsed = c.goalTokensUsed
+                if (c.id == fg) foregroundChanged = true
+            }
         }
         return foregroundChanged
     }
@@ -711,6 +728,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
 
     /**
+     * 本会话是否处于目标自主循环（仅 ACTIVE 为 true）。
+     *
+     * 三处共用同一个判定：系统提示块注入、goal_status 工具下发、工具执行时校验。
+     * 分开写很容易漂移（历史上就出现过提示词要求调某个工具、工具却没下发的情况）。
+     */
+    private fun goalActiveFor(conversationId: Long): Boolean {
+        val s = slotOf(conversationId)
+        return s.goalStatus == GoalStatus.ACTIVE && !s.goal.isNullOrBlank()
+    }
+
+    /**
      * 本轮请求实际下发的设置：全局设置 + 本会话的两个覆盖档。
      * ChatRepository 收到的就是这份，它内部（含 resolveCallContext）不必再关心会话差异。
      */
@@ -718,7 +746,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         var s = _uiState.settings.copy(
             toolPermissionMode = effectivePermissionMode(conversationId),
             reasoningEffort = effectiveReasoningEffort(conversationId),
-            fastMode = slotOf(conversationId).fastMode
+            fastMode = slotOf(conversationId).fastMode,
+            persistentMode = slotOf(conversationId).persistentMode,
+            // 目标下发：仅 ACTIVE 才注入提示块并下发 goal_status。
+            // PAUSED/COMPLETED/BLOCKED/EXHAUSTED 都不注入——那些状态下循环已停，
+            // 再告诉模型「你处于自主循环」会让它自作主张继续跑。
+            goal = slotOf(conversationId).goal.orEmpty(),
+            goalActive = goalActiveFor(conversationId)
+        )
+        // 把同一份判定推给工具层：goal_status 工具执行时要校验「确实有进行中的目标」。
+        // 必须与上面的 goalActive、以及 getApiTools 的 goalActive 参数同源，
+        // 否则会出现「工具下发了、模型调了却被拒」这种自相矛盾。
+        com.wy.openx.tools.AppContextHolder.setActiveGoal(
+            conversationId, s.goalActive && s.goal.isNotBlank()
         )
         // 【会话级模型】把本会话选定的提供商「整套」摊平进来（与 resolveActiveProvider 同口径）。
         // 不能只改 model：否则日志/记账/回退路径里的 baseUrl、Key 仍是全局那家，
@@ -934,6 +974,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.modelOverride = c.model
                     // 快速模式同理：真源在 Room，建槽即灌，否则重启后开关会静默回到关闭。
                     it.fastMode = c.fastMode
+                    it.persistentMode = c.persistentMode
+                    // 目标同样建槽即灌：它决定会话会不会自己续跑，丢了就「看着在跑、其实早停」。
+                    it.goal = c.goal
+                    it.goalStatus = c.goalStatus
+                    it.goalTurnCount = c.goalTurnCount
+                    it.goalTokensUsed = c.goalTokensUsed
                     // 标题定稿标志同样建槽即灌：否则重启后槽位默认 false，
                     // 在已有会话里发一条消息就会重新生成标题并覆盖旧标题。
                     it.titleFinalized = c.titleFinalized
@@ -1551,6 +1597,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
          * 满 6 个已足够占满一台中端机的内存预算。
          */
         const val MAX_CONCURRENT_SESSIONS = 6
+
+        /**
+         * 持续模式的续跑指令（作为下一轮的合成 user 正文）。
+         *
+         * 写法参照 Codex：**不重复原任务**（原任务在历史里，重复只会让模型以为目标变了），
+         * 只要求它接着干、并用证据自查。具体行为规则在系统提示词里（见 ChatRepository
+         * 的 PERSISTENT_MODE_PROMPT），这里只负责「把下一轮踢起来」。
+         */
+        const val PERSISTENT_CONTINUATION_TEXT =
+            "继续推进当前任务。先简要说明上一轮的实际进展与当前卡点，然后直接动手做下一件事；" +
+                "全部完成后调用 goal_complete 宣告完成。"
+
+        /** 目标文本上限：再长的内容应该拆成多个目标，而不是当目标写。 */
+        const val MAX_GOAL_CHARS = 2000
+
+        /**
+         * 目标循环连续无进展轮数的上限。达到即置为「受阻」并停。
+         *
+         * 为什么不靠文本识别：模型在目标循环里空转时往往真的什么工具也不调（它认为已做完），
+         * 连续 3 轮如此就是明确信号。这个判定比文本启发式硬得多。
+         */
+        const val MAX_GOAL_EMPTY_TURNS = 3
+
+        /**
+         * 目标自主循环的续跑指令（合成轮正文）。带轮数与目标回显：
+         * 让模型在长循环里始终看得到「现在是第几轮、要做什么」。
+         */
+        fun goalContinuationText(goal: String, turn: Int): String =
+            "【目标自主循环 · 第 $turn 轮】继续推进目标：$goal\n" +
+                "按系统提示中的完成审计与受阻审计规则决定是否调用 goal_status；未达成则直接继续下一步。"
         // 标题触发轮数见 ConversationTitlePolicy.SUMMARY_TURNS（第一轮即触发，失败后续轮次重试）。
 
         /** 调用记录保留期：90 天。统计页最大按月聚合，再久的数据不会被读到。 */
@@ -2952,13 +3028,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      *   输入框、也不建用户气泡（避免把系统通知伪装成用户发言）。
      * @param targetConversationId 非空表示**为指定会话**跑一轮（后台会话也能被唤醒）；
      *   为空则用当前前台会话。所有会话级读写都以它为准，不依赖前台投影。
+     * @param continuation true 表示这轮是持续模式的**自动续跑轮**（不是用户新指令）：
+     *   不重置轮次计数，也不把上轮的完成标记清掉。
      * @return 是否真正发起了这一轮（false = 被守卫拦下，如并发闸门已满 / 未选模型 / 空文本）。
      *   合成轮调用方据此决定通知是「已送达」还是「退回队列」。
      */
     fun sendMessage(
         queuedMsgId: Long? = null,
         overrideText: String? = null,
-        targetConversationId: Long? = null
+        targetConversationId: Long? = null,
+        continuation: Boolean = false
     ): Boolean {
         if (queuedMsgId == null && overrideText == null && uiState.isSending) {
             // AI 正在回复：消息**立即作为气泡入列并落库**，不是只存进内存队列。
@@ -3069,6 +3148,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         slotOf(sendCid).stopRequested = false
+        // 本轮工具计数归零：持续模式靠它判断「这一轮到底有没有真干活」。
+        slotOf(sendCid).turnToolCalls = 0
+
+        // 用户新指令 = 新任务：轮次计数归零，上轮残留的完成标记也丢掉。
+        // 续跑轮不能归零，否则永远跑不到上限（每轮都从 0 开始）。
+        if (!continuation && queuedMsgId == null && overrideText == null) {
+            slotOf(sendCid).persistentRound = 0
+            com.wy.openx.tools.AppContextHolder.clearGoalComplete(sendCid)
+        }
 
         // 斜杠命令 / `!shell` 只对用户输入有意义；合成轮（后台通知）不走这两条，
         // 否则通知正文若以 `/` 开头会被误当命令执行。
@@ -3149,6 +3237,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // （立即发送打断长工具时，阻塞工具结束后才跑到的 finally 不能复位新轮的
             // isSending / 触发自动压缩 / 抢出队）。
             val myGen = rq.runGeneration
+            // 本轮是否真正拿到了模型回复。持续模式靠它避免「网络失败也一直续跑」——
+            // 失败轮该停下来让用户看到错误，而不是默默重试到轮次上限。
+            var turnSucceeded = false
+            // 本轮模型的实际 token 消耗（输入+输出）：goal 自主循环的预算靠它累计。
+            var turnTokensUsed = 0
+            // 本轮模型的最终正文：持续模式用它做「口头宣告完成」的兜底识别（见 PERSISTENT_CLAIM）。
+            var turnFinalText = ""
             try {
             // 合成轮（后台任务完成通知）不解析 @文件引用、不带附件：文本本身就是完整指令。
             val isSynthetic = overrideText != null
@@ -3353,6 +3448,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     enableWebSearch = true,
                     enableFileTools = true,
                     enableMultiAgent = true,
+                    // 持续模式开启时才下发 goal_complete：不开时模型看不到它（不会误调），
+                    // 开了它就是「任务做完了」的正规出口。漏传这个参数 = 模型永远调不到。
+                    enablePersistentMode = rq.persistentMode,
+                    // 有 ACTIVE 目标时才下发 goal_status：没目标时它无意义，
+                    // 且会让模型误以为自己身处自主循环。
+                    goalActive = goalActiveFor(requestConversationId),
                     // 权限档位统一接管工具下发（构建/股票/规划均适用；聊天模式上面已整体禁用）：
                     // readonly 档不下发写/执行类；非股票模式仍去掉量化类，降低每轮固定 token 开销。
                     agentMode = rq.agentMode,
@@ -3774,6 +3875,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val settled = messages.dropLastWhile { it.role == MessageRole.USER && it.queued }.size
                         messages = messages.toMutableList().also { it.add(settled, toolCallMsg) }
                         currentToolName = toolName
+                        // 本轮的「有没有真干活」计数，持续模式据此识别纯文本收尾。
+                        turnToolCalls++
                         // 走到工具调用 = 本轮请求已经成功返回，不在重连中。
                         // 与 `flushDeltaToMessages` 同一理由：被打断旧轮的迟到写入不能留在状态上。
                         reconnecting = false
@@ -3920,6 +4023,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             val replyTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
             val assistantText = result.getOrElse { "请求失败：${it.message ?: "未知错误"}" }
+            turnFinalText = assistantText
             val elapsedTime = System.currentTimeMillis() - requestStartTime
             val finalResponseTokens = responseTokens
             // 输出 token：取最后一轮 API 真实 completion_tokens（消息展示，不累计、不估算）
@@ -3959,6 +4063,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // 否则会把「排队消息」误当 lastMsg：角色判错，更新也会落到排队气泡上。
             val lastMsg = current.lastSettledOrNull()
             val isSuccess = result.isSuccess
+            turnSucceeded = isSuccess
+            turnTokensUsed = accumulatedInput + accumulatedOutput
             // Token 统计埋点：归属取**本次请求实际用的**提供商/模型（见 recordLlmCall）
             recordLlmCall(
                 kind = "chat",
@@ -4191,18 +4297,415 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // 唤醒本会话送达（否则它会一直等到下次用户发言才搭车）。有排队消息则跳过，
                 // 交给接替的那一轮（搭车或它结束时的兜底）。
                 if (!hadQueued) {
+                    // 先判持续模式续跑，再决定要不要送达通知。
+                    //
+                    // 顺序不能反：sendMessage 的 isSending 是在 launch 的协程体内才置位的，
+                    // 若先 flush 通知（它会 launch 一轮）再判续跑，此刻 isSending 还是 false，
+                    // 两边会同时开一轮——同一会话双开，代次互踩。改成「续跑先占位，
+                    // 通知交给续跑那一轮结束时兜底」，两者必居其一。
+                    var continued = false
                     try {
-                        flushPendingNotificationsFor(requestConversationId)
+                        val goalSlot = slotOf(requestConversationId)
+                        val goalOwnsTurn = goalSlot.goal?.isNotBlank() == true &&
+                            goalSlot.goalStatus == GoalStatus.ACTIVE
+                        if (goalOwnsTurn) {
+                            // ACTIVE 目标全权接管本轮：它可能续跑，也可能刚判定完成/受阻/耗尽而停。
+                            // 此时不能再让持续模式接手，否则会出现「目标刚说完成，
+                            // 持续模式又踢一轮」的矛盾行为。
+                            continued = maybeContinueGoalTask(
+                                requestConversationId, turnSucceeded,
+                                goalSlot.turnToolCalls > 0, turnTokensUsed
+                            )
+                        } else {
+                            continued = maybeContinuePersistentTask(
+                                requestConversationId, turnSucceeded, turnFinalText
+                            )
+                        }
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        android.util.Log.e("MainViewModel", "后台通知兜底送达失败: $e", e)
+                        android.util.Log.e("MainViewModel", "持续模式续跑失败: $e", e)
+                    }
+                    if (!continued) {
+                        try {
+                            flushPendingNotificationsFor(requestConversationId)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            android.util.Log.e("MainViewModel", "后台通知兜底送达失败: $e", e)
+                        }
                     }
                 }
                 } // 过期轮守卫 end：else 分支见上
             }
         }
         return true
+    }
+
+    /**
+     * `/goal` 命令：设定目标并起自主循环，或查看/暂停/恢复/清除。
+     *
+     * 设定即自动起第一轮（不等用户再发消息）——这是 AiCode 的设计，也是它比
+     * 「一个开关」好用的地方：用户写完目标就该走开，不该还要再点一次发送。
+     *
+     * 不擅自改用户的 agentMode：但 chat 模式整体禁用工具，目标循环在那里跑不动，
+     * 所以那种情况下直接告知而不是偷偷切档（切档会让用户的其他设置意外生效）。
+     */
+    private fun handleGoalCommand(rawArg: String) {
+        val cid = uiState.currentConversationId
+        uiState = uiState.copy(prompt = "")
+        val slot = slotOf(cid)
+        val lower = rawArg.lowercase(Locale.ROOT)
+        when {
+            rawArg.isEmpty() -> showGoalStatus(cid, slot)
+            lower == "clear" || lower == "off" || lower == "清除" || lower == "清空" -> clearGoal(cid)
+            lower == "pause" || lower == "暂停" -> pauseGoal(cid)
+            lower == "resume" || lower == "继续" || lower == "恢复" -> resumeGoal(cid)
+            else -> setGoal(cid, rawArg)
+        }
+    }
+
+    /** 目标卡片的动作入口（"pause" / "resume" / "clear"）：复用命令实现，避免两套逻辑漂移。 */
+    fun goalAction(action: String) = handleGoalCommand(action)
+
+    /** 无参数：把当前目标、状态、已用预算以系统消息回显。 */
+    private fun showGoalStatus(conversationId: Long, slot: SessionSlot) {
+        val goal = slot.goal?.takeIf { it.isNotBlank() }
+        val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        val body = if (goal == null) {
+            "当前会话未设定目标。用法：`/goal <要达成的目标>`；`/goal pause` 暂停、`/goal resume` 继续、`/goal clear` 清除。"
+        } else {
+            buildString {
+                appendLine("目标：$goal")
+                appendLine("状态：${goalStatusLabel(slot.goalStatus)}")
+                appendLine("已续跑：${slot.goalTurnCount} 轮，已用 ${slot.goalTokensUsed} token")
+                append("预算上限：${uiState.settings.goalMaxTurns} 轮 / ${uiState.settings.goalMaxTokens} token")
+            }.trimEnd()
+        }
+        val msg = ChatMessageModel(nextMessageId.incrementAndGet(), MessageRole.SYSTEM, "系统", time, body)
+        editSlot(conversationId) { messages = messages + msg }
+        viewModelScope.launch { messageRepository.insert(conversationId, msg) }
+    }
+
+    private fun goalStatusLabel(status: GoalStatus?): String = when (status) {
+        GoalStatus.ACTIVE -> "进行中"
+        GoalStatus.PAUSED -> "已暂停"
+        GoalStatus.COMPLETED -> "已达成"
+        GoalStatus.BLOCKED -> "受阻"
+        GoalStatus.EXHAUSTED -> "预算耗尽"
+        null -> "未设定"
+    }
+
+    /** 设定/覆盖目标，重置预算计数，并立刻起第一轮。 */
+    private fun setGoal(conversationId: Long, text: String) {
+        // 命名不能叫 goal：editSlot 的 lambda 里隐式接收者是 SessionSlot，
+        // 它的 goal 成员作用域**比外层局部变量更内层**，写 `goal = goal` 会自赋值旧值。
+        val goalText = text.trim().take(MAX_GOAL_CHARS)
+        if (goalText.isEmpty()) return
+        if (slotOf(conversationId).agentMode == "chat") {
+            appendSystemNotice(conversationId, "聊天模式已禁用工具，目标循环无法推进。请先切到构建模式再设目标。")
+            return
+        }
+        editSlot(conversationId) {
+            goal = goalText
+            goalStatus = GoalStatus.ACTIVE
+            goalTurnCount = 1
+            goalTokensUsed = 0
+            goalEmptyTurns = 0
+        }
+        AppContextHolder.setActiveGoal(conversationId, true)
+        // 起始轮数直接写 1：分两条 UPDATE（置 0 再自增）并发时顺序不保证，
+        // 自增先跑会被置 0 抹掉，预算少计一轮。
+        viewModelScope.launch {
+            conversationRepository.setGoal(conversationId, goalText, GoalStatus.ACTIVE.name, startTurn = 1)
+        }
+        appendSystemNotice(
+            conversationId,
+            "已设定目标：$goalText\nAI 将自主循环推进，直到达成、受阻或预算耗尽（上限 ${uiState.settings.goalMaxTurns} 轮 / ${uiState.settings.goalMaxTokens} token）。" +
+                "可随时 `/goal pause` / `/goal resume` / `/goal clear`。"
+        )
+        // 直接起第一轮：不等用户再发一条消息。
+        sendMessage(
+            overrideText = goalContinuationText(goalText, 1),
+            targetConversationId = conversationId,
+            continuation = true
+        )
+    }
+
+    private fun clearGoal(conversationId: Long) {
+        editSlot(conversationId) {
+            goal = null
+            goalStatus = null
+            goalTurnCount = 0
+            goalTokensUsed = 0
+            goalEmptyTurns = 0
+        }
+        AppContextHolder.setActiveGoal(conversationId, false)
+        AppContextHolder.clearGoalSignal(conversationId)
+        viewModelScope.launch { conversationRepository.setGoal(conversationId, null, null) }
+        appendSystemNotice(conversationId, "已清除当前目标。")
+    }
+
+    private fun pauseGoal(conversationId: Long) {
+        val slot = slotOf(conversationId)
+        if (slot.goal.isNullOrBlank()) {
+            appendSystemNotice(conversationId, "当前会话未设定目标。")
+            return
+        }
+        // 立即打断当前正在跑的这一轮：否则「暂停」只挡住下一轮，当前轮会把工具全跑完
+        // （目标模式下工具自动放行，看起来就是「点了暂停还在干活」）。
+        // 用 insertStopNotice=false：停止提示由下面的「目标已暂停」统一给，避免两条重复。
+        val wasGenerating = slot.isSending || slot.streamJob?.isActive == true
+        if (wasGenerating) stopStreaming(conversationId, insertStopNotice = false)
+        editSlot(conversationId) { goalStatus = GoalStatus.PAUSED }
+        AppContextHolder.setActiveGoal(conversationId, false)
+        viewModelScope.launch { conversationRepository.setGoalStatus(conversationId, GoalStatus.PAUSED.name) }
+        appendSystemNotice(conversationId, "目标已暂停。用 `/goal resume` 继续。")
+    }
+
+    private fun resumeGoal(conversationId: Long) {
+        val slot = slotOf(conversationId)
+        val goal = slot.goal?.takeIf { it.isNotBlank() }
+        if (goal == null) {
+            appendSystemNotice(conversationId, "当前会话未设定目标。")
+            return
+        }
+        editSlot(conversationId) {
+            goalStatus = GoalStatus.ACTIVE
+            goalEmptyTurns = 0
+        }
+        AppContextHolder.setActiveGoal(conversationId, true)
+        viewModelScope.launch { conversationRepository.setGoalStatus(conversationId, GoalStatus.ACTIVE.name) }
+        appendSystemNotice(conversationId, "目标已恢复，继续自主循环。")
+        val nextTurn = slot.goalTurnCount + 1
+        editSlot(conversationId) { goalTurnCount = nextTurn }
+        viewModelScope.launch { conversationRepository.incrementGoalTurn(conversationId) }
+        sendMessage(
+            overrideText = goalContinuationText(goal, nextTurn),
+            targetConversationId = conversationId,
+            continuation = true
+        )
+    }
+
+    /**
+     * 持续模式的自动续跑：一轮正常收尾后，判断要不要立刻接着开下一轮。
+     *
+     * 停止条件（任一满足即不续跑）：
+     * - 本会话没开持续模式；
+     * - 用户按了停止（明确的中断意图，不能自动推翻）；
+     * - 模型已通过 goal_complete 宣告完成；
+     * - 模型口头声明完成（没调 goal_complete 时的兜底，防空转）；
+     * - 本轮未调用任何工具（纯文本收尾 = 模型自己收尾）；
+     * - 本轮失败（网络/接口错误该让用户看到，而不是默默重试到上限）；
+     * - 已有排队消息或通知轮接手（用户指令优先于自动续跑）；
+     * - 已续跑满 `settings.persistentMaxRounds` 轮（安全阀）。
+     *
+     * 轮次计数在「用户发新指令」时归零（见 sendMessage），所以上限是按单个任务算的，
+     * 不会随着会话越来越长而永久失效。
+     *
+     * @return true = 已起续跑轮（调用方不要再起通知轮，否则同一会话双开）。
+     */
+    private fun maybeContinuePersistentTask(
+        conversationId: Long,
+        turnSucceeded: Boolean,
+        turnFinalText: String
+    ): Boolean {
+        val slot = slotOf(conversationId)
+        if (!slot.persistentMode) return false
+        if (slot.stopRequested) {
+            // 用户手动停止：本轮不该续跑，轮次也归零（下次发新消息重新计）。
+            slot.persistentRound = 0
+            return false
+        }
+        // consume 语义：取走即清。不消费掉的话，这个标记会一直留着，
+        // 让后续每一轮都误以为「已完成」而不再续跑。
+        if (com.wy.openx.tools.AppContextHolder.consumeGoalComplete(conversationId)) {
+            slot.persistentRound = 0
+            appendSystemNotice(conversationId, "任务已完成，持续模式停止续跑")
+            return false
+        }
+        if (!turnSucceeded) {
+            slot.persistentRound = 0
+            return false
+        }
+        // 用户又发了消息、或已有轮在跑：让它们先跑，不在这里抢一轮。
+        if (slot.messageQueue.isNotEmpty() || slot.isSending) return false
+
+        // 兜底一：模型**口头宣告完成**但没调 goal_complete。
+        // 这是实机上最常见的空转来源：它说「已完成」，状态机不认，续跑，它再说一遍。
+        // 判定规则（只看末尾/排除疑问句/排除未完词）见 [PersistentCompletion]。
+        if (com.wy.openx.data.util.PersistentCompletion.isCompletionClaim(turnFinalText)) {
+            slot.persistentRound = 0
+            appendSystemNotice(
+                conversationId,
+                "模型已声明完成（未调用 goal_complete），持续模式停止续跑。" +
+                    "若任务其实没做完，直接告诉它继续即可。"
+            )
+            return false
+        }
+
+        // 兜底二：本轮一个工具都没调 = 纯文本收尾，模型认为无事可做。
+        // 再续跑只会得到同样的回答，白白烧 token（用户实测的反复空转就是这种形态）。
+        if (slot.turnToolCalls == 0) {
+            slot.persistentRound = 0
+            appendSystemNotice(
+                conversationId,
+                "本轮未调用任何工具（模型未继续干活），持续模式停止续跑"
+            )
+            return false
+        }
+
+        val maxRounds = uiState.settings.persistentMaxRounds
+        if (maxRounds <= 0) return false
+        if (slot.persistentRound >= maxRounds) {
+            slot.persistentRound = 0
+            appendSystemNotice(
+                conversationId,
+                "已续跑 $maxRounds 轮仍未宣告完成，持续模式停止（可在偏好设置里调高轮数上限）"
+            )
+            return false
+        }
+        slot.persistentRound++
+        val started = sendMessage(
+            overrideText = PERSISTENT_CONTINUATION_TEXT,
+            targetConversationId = conversationId,
+            continuation = true
+        )
+        // 没真正开起来（并发闸门满 / 模型未选）就把额度还回去：
+        // 否则这些「没跑成的续跑」会白白吃掉上限，任务还没推进就停。
+        if (!started) slot.persistentRound--
+        return started
+    }
+
+    /**
+     * 目标（`/goal`）自主循环的续跑判定。
+     *
+     * 与 [maybeContinuePersistentTask] 的关系：两者都能自动起下一轮，**同时生效会双开**，
+     * 所以此函数优先——会话有 ACTIVE 目标时由目标循环接管（它有目标文本、轮数+token 双预算、
+     * complete/blocked 两种出口），持续模式让位；没有 ACTIVE 目标时才轮到持续模式。
+     * 这不是把两个功能合并，而是两个都能续跑时必须定的优先级。
+     *
+     * @param turnHadActivity 本轮是否调用过工具（有动作 = 有进展的代理指标）
+     * @return true = 已起目标续跑轮，调用方不得再起持续模式轮或通知轮。
+     */
+    private fun maybeContinueGoalTask(
+        conversationId: Long,
+        turnSucceeded: Boolean,
+        turnHadActivity: Boolean,
+        turnTokensUsed: Int
+    ): Boolean {
+        val slot = slotOf(conversationId)
+        val goal = slot.goal?.takeIf { it.isNotBlank() } ?: return false
+        // 只有 ACTIVE 才循环：PAUSED 是用户主动暂停，COMPLETED/BLOCKED/EXHAUSTED 是本轮刚定的结论。
+        if (slot.goalStatus != GoalStatus.ACTIVE) return false
+
+        // 本轮 token 无条件记账（哪怕接下来不续跑）：预算要反映真实花费。
+        if (turnTokensUsed > 0) {
+            editSlot(conversationId) { goalTokensUsed += turnTokensUsed }
+            viewModelScope.launch { conversationRepository.addGoalTokens(conversationId, turnTokensUsed) }
+        }
+
+        if (slot.stopRequested) {
+            // 用户按停止：必须置 PAUSED 而不是只停循环。状态留在 ACTIVE 的话，
+            // 下一轮 settingsFor 仍会注入目标提示块并下发 goal_status，
+            // 模型会以为还在自主循环里继续自作主张——正是用户按停止想阻止的事。
+            // 置 PAUSED 同时让卡片的「继续」按钮语义成立（否则已是 ACTIVE 无需 resume）。
+            finishGoal(conversationId, GoalStatus.PAUSED, "用户手动停止")
+            return false
+        }
+        // 模型自报结论：complete / blocked 都交还控制权。
+        val signal = AppContextHolder.consumeGoalSignal(conversationId)
+        if (signal != null) {
+            val (action, reason) = signal
+            when (action) {
+                "complete" -> {
+                    finishGoal(conversationId, GoalStatus.COMPLETED, reason)
+                    return false
+                }
+                "blocked" -> {
+                    finishGoal(conversationId, GoalStatus.BLOCKED, reason)
+                    return false
+                }
+            }
+        }
+        if (!turnSucceeded) return false
+        if (slot.messageQueue.isNotEmpty() || slot.isSending) return false
+
+        // 空转检测：连续多轮一个工具都没调 = 模型已无事可做，再跑也是重复回答。
+        // 置为「受阻」而不是静默停，用户能从卡片上看出原因并决定 resume。
+        if (!turnHadActivity) {
+            val empty = slot.goalEmptyTurns + 1
+            if (empty >= MAX_GOAL_EMPTY_TURNS) {
+                editSlot(conversationId) { goalEmptyTurns = 0 }
+                finishGoal(
+                    conversationId, GoalStatus.BLOCKED,
+                    "连续 $MAX_GOAL_EMPTY_TURNS 轮无实际动作（未调用任何工具）"
+                )
+                return false
+            }
+            editSlot(conversationId) { goalEmptyTurns = empty }
+        } else {
+            editSlot(conversationId) { goalEmptyTurns = 0 }
+        }
+
+        // 双预算：轮数与 token 任一触顶即停。token 是真实成本单位——单轮可能烧几万，
+        // 只限轮数会让费用不可控。
+        val maxTurns = uiState.settings.goalMaxTurns
+        val maxTokens = uiState.settings.goalMaxTokens
+        if (maxTurns in 1..slot.goalTurnCount || (maxTokens > 0 && slot.goalTokensUsed >= maxTokens)) {
+            finishGoal(
+                conversationId, GoalStatus.EXHAUSTED,
+                "轮数 ${slot.goalTurnCount}/$maxTurns，token ${slot.goalTokensUsed}/$maxTokens"
+            )
+            return false
+        }
+
+        // slot 就是 editSlot 操作的同一个对象，自增后它的值已变；
+        // 先把本轮轮次算出来再用，否则指令里会多报一轮。
+        val nextTurn = slot.goalTurnCount + 1
+        editSlot(conversationId) { goalTurnCount = nextTurn }
+        viewModelScope.launch { conversationRepository.incrementGoalTurn(conversationId) }
+        val started = sendMessage(
+            overrideText = goalContinuationText(goal, nextTurn),
+            targetConversationId = conversationId,
+            continuation = true
+        )
+        // 没真正开起来（闸门满 / 未选模型）就退回轮数，不白白吃掉预算。
+        if (!started) editSlot(conversationId) { goalTurnCount -= 1 }
+        return started
+    }
+
+    /** 结束目标循环：置状态、推工具层标志、写一条带结论的系统消息。 */
+    private fun finishGoal(
+        conversationId: Long,
+        status: GoalStatus,
+        reason: String
+    ) {
+        val label = when (status) {
+            GoalStatus.COMPLETED -> "目标已达成"
+            GoalStatus.BLOCKED -> "目标受阻"
+            GoalStatus.EXHAUSTED -> "目标预算耗尽"
+            GoalStatus.PAUSED -> "目标循环已停止（目标保留）"
+            GoalStatus.ACTIVE -> "目标循环进行中"
+        }
+        editSlot(conversationId) { goalStatus = status }
+        AppContextHolder.setActiveGoal(conversationId, false)
+        viewModelScope.launch { conversationRepository.setGoalStatus(conversationId, status.name) }
+        val detail = reason.takeIf { it.isNotBlank() }?.let { "：$it" }.orEmpty()
+        appendSystemNotice(
+            conversationId,
+            "$label$detail\n可用 /goal resume 继续、/goal clear 清除。"
+        )
+    }
+
+    /** 往指定会话的消息流插一条系统提示（落库，切会话/重启后仍可见）。 */
+    private fun appendSystemNotice(conversationId: Long, text: String) {
+        val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        val msg = ChatMessageModel(
+            nextMessageId.incrementAndGet(), MessageRole.SYSTEM, "系统", time, text
+        )
+        editSlot(conversationId) { messages = messages + msg }
+        viewModelScope.launch { messageRepository.insert(conversationId, msg) }
     }
 
     /**
@@ -5048,6 +5551,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return type == com.wy.openx.data.model.ProviderType.OPENAI
     }
 
+    /**
+     * 切换本会话的持续模式：任务未完则自动续跑下一轮，直到模型宣告完成或跑满轮次上限。
+     *
+     * 纯会话级（同快速模式）。开启时把轮次计数归零——用户此刻按下开关，
+     * 语义就是「从现在这一轮开始算」，不该继承上一轮已经跑掉的额度。
+     */
+    fun setPersistentMode(enabled: Boolean) {
+        val cid = uiState.currentConversationId
+        if (slotOf(cid).persistentMode == enabled) return
+        editSlot(cid) {
+            persistentMode = enabled
+            persistentRound = 0
+        }
+        // 开关翻转即丢掉残留的完成标记：上一轮留下的「已完成」不该让新任务直接停跑。
+        com.wy.openx.tools.AppContextHolder.clearGoalComplete(cid)
+        viewModelScope.launch { conversationRepository.setPersistentMode(cid, enabled) }
+        showToast(if (enabled) "本会话持续模式：已开启（最多续跑 ${uiState.settings.persistentMaxRounds} 轮）" else "本会话持续模式：已关闭")
+    }
+
     /** 刷新项目工作区列表（filesDir/workspace/projects 下子目录名）。 */
     fun refreshProjects() {
         viewModelScope.launch {
@@ -5478,6 +6000,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     messageRepository.insert(cid, msg)
                 }
             }
+            "/goal" -> handleGoalCommand(args.drop(1).joinToString(" ").trim())
             else -> {
                 val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
                 uiState = uiState.copy(

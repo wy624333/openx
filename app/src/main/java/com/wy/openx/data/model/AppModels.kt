@@ -120,11 +120,50 @@ data class ConversationModel(
      */
     val fastMode: Boolean = false,
     /**
+     * 本会话的持续模式开关：开启后任务未完成就自动续跑下一轮。
+     * 详见 [com.wy.openx.data.local.ConversationEntity.persistentMode]。
+     */
+    val persistentMode: Boolean = false,
+    /**
+     * 会话持续目标文本（`/goal` 设定）；null = 未设定。
+     * 详见 [com.wy.openx.data.local.ConversationEntity.goal]。
+     */
+    val goal: String? = null,
+    /** 目标生命周期；[goal] 为 null 时无意义。 */
+    val goalStatus: GoalStatus? = null,
+    /** 本目标已自主续跑轮数。 */
+    val goalTurnCount: Int = 0,
+    /** 本目标期间已消耗 token（输入+输出）。 */
+    val goalTokensUsed: Int = 0,
+    /**
      * 标题是否已定稿：AI 生成成功或用户手动改名。true 后不再自动生成标题。
      * 持久化以扛住 App 重启（原先只在内存，重启即重生成并覆盖）。
      */
     val titleFinalized: Boolean = false
 )
+
+/**
+ * 会话持续目标（goal）的生命周期。
+ *
+ * 与「持续模式」的区别见 [ConversationModel.goal]：goal 带目标文本并每轮注入提示词。
+ * 两者同时开启时 goal 优先（它有明确的结束语义与预算）。
+ */
+enum class GoalStatus {
+    /** 自主循环进行中。 */
+    ACTIVE,
+
+    /** 用户暂停（`/goal pause`），不再自动续跑，但目标保留。 */
+    PAUSED,
+
+    /** 模型判定已达成（goalStatus(action=complete)）。 */
+    COMPLETED,
+
+    /** 受阻，需用户介入（模型自报，或连续无进展轮自动置位）。 */
+    BLOCKED,
+
+    /** 轮次或 token 预算耗尽。 */
+    EXHAUSTED
+}
 
 data class AgentModel(
     val id: Long,
@@ -458,6 +497,23 @@ data class AppSettings(
     val fastMode: Boolean = false,
 
     /**
+     * 持续模式开关（下发载体，同 [fastMode]）。
+     *
+     * 仓库层读它决定要不要把「任务未完则继续」的规则写进系统提示词；
+     * 真正的续跑判定在 VM。
+     */
+    val persistentMode: Boolean = false,
+
+    /**
+     * 会话持续目标文本（下发载体，由 VM 按会话注入）。仓库层读它拼
+     * 「当前会话目标」系统提示块；空串 = 无目标。
+     */
+    val goal: String = "",
+
+    /** 目标是否处于自主循环中（仅 ACTIVE 为 true）：决定提示块与 goalStatus 工具是否下发。 */
+    val goalActive: Boolean = false,
+
+    /**
      * 模型选择的「全局设置模式」开关（**默认关**）。与上面两个开关**方向一致**：
      * **开 = 全局模式**，聊天页切模型改全局当前提供商；
      * **关（默认）= 会话级模式**，聊天页切模型只改当前会话（写入会话的 providerId/model 并持久化），
@@ -492,6 +548,31 @@ data class AppSettings(
      * 默认 6（与此前写死的 MAX_RETRIES 一致）。
      */
     val maxNetworkRetries: Int = 6,
+
+    /**
+     * 持续模式最多续跑多少轮（偏好设置）。
+     *
+     * 这是**安全阀**：模型自己宣告目标达成（goal_complete）是首选出口，
+     * 但它可能永远不宣告（卡在同一个失败点反复重试、或反复「再检查一下」），
+     * 所以必须有一个硬上限。0 = 不续跑（等价于关掉持续模式）。
+     */
+    val persistentMaxRounds: Int = 20,
+
+    /**
+     * `/goal` 自主循环的轮次上限（偏好设置）。0 = 不限制轮数（仍受 token 预算约束）。
+     *
+     * 与 [persistentMaxRounds] 分开：goal 每轮带着明确目标文本与审计规则，
+     * 跑得更稳，默认给比持续模式更大的额度。
+     */
+    val goalMaxTurns: Int = 50,
+
+    /**
+     * `/goal` 自主循环的 token 预算（输入+输出合计，偏好设置）。0 = 不限制。
+     *
+     * 为什么光有轮数不够：单轮可能烧掉几万 token（大文件读取 + 长思考），
+     * 轮数上限下费用可以差出一个量级。token 才是真实的成本单位。
+     */
+    val goalMaxTokens: Int = 2_000_000,
 
     /**
      * MCP 请求超时（秒，偏好设置）：MCP 出网请求与连接超时；stdio 最低 120 秒；**0 = 不限制**。

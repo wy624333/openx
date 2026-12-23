@@ -106,6 +106,9 @@ class SettingsStore(private val context: Context) {
             firstByteTimeoutSec = (prefs[Keys.firstByteTimeoutSec] ?: 120).coerceIn(0, 86_400),
             streamIdleTimeoutSec = (prefs[Keys.streamIdleTimeoutSec] ?: 300).coerceIn(0, 86_400),
             maxNetworkRetries = (prefs[Keys.maxNetworkRetries] ?: 6).coerceIn(0, 20),
+            persistentMaxRounds = (prefs[Keys.persistentMaxRounds] ?: 20).coerceIn(0, 200),
+            goalMaxTurns = (prefs[Keys.goalMaxTurns] ?: 50).coerceIn(0, 500),
+            goalMaxTokens = (prefs[Keys.goalMaxTokens] ?: 2_000_000).coerceIn(0, 100_000_000),
             mcpRequestTimeoutSec = (prefs[Keys.mcpRequestTimeoutSec] ?: 60).coerceIn(0, 3600),
             autoArchiveDays = prefs[Keys.autoArchiveDays] ?: 0,
             restoreLastConversation = prefs[Keys.restoreLastConversation] ?: true,
@@ -212,6 +215,9 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.firstByteTimeoutSec] = settings.firstByteTimeoutSec.coerceIn(0, 86_400)
             prefs[Keys.streamIdleTimeoutSec] = settings.streamIdleTimeoutSec.coerceIn(0, 86_400)
             prefs[Keys.maxNetworkRetries] = settings.maxNetworkRetries.coerceIn(0, 20)
+            prefs[Keys.persistentMaxRounds] = settings.persistentMaxRounds.coerceIn(0, 200)
+            prefs[Keys.goalMaxTurns] = settings.goalMaxTurns.coerceIn(0, 500)
+            prefs[Keys.goalMaxTokens] = settings.goalMaxTokens.coerceIn(0, 100_000_000)
             prefs[Keys.mcpRequestTimeoutSec] = settings.mcpRequestTimeoutSec.coerceIn(0, 3600)
             prefs[Keys.autoArchiveDays] = settings.autoArchiveDays
             prefs[Keys.restoreLastConversation] = settings.restoreLastConversation
@@ -337,6 +343,9 @@ class SettingsStore(private val context: Context) {
         val firstByteTimeoutSec = intPreferencesKey("first_byte_timeout_sec")
         val streamIdleTimeoutSec = intPreferencesKey("stream_idle_timeout_sec")
         val maxNetworkRetries = intPreferencesKey("max_network_retries")
+        val persistentMaxRounds = intPreferencesKey("persistent_max_rounds")
+        val goalMaxTurns = intPreferencesKey("goal_max_turns")
+        val goalMaxTokens = intPreferencesKey("goal_max_tokens")
         val mcpRequestTimeoutSec = intPreferencesKey("mcp_request_timeout_sec")
         val autoArchiveDays = intPreferencesKey("auto_archive_days")
         val restoreLastConversation = booleanPreferencesKey("restore_last_conversation")
