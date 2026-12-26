@@ -748,13 +748,24 @@ fun AgentConsoleScreen(
         for (r in ranges) for (i in r.fromIndex..r.toIndex) arr[i] = r
         arr
     }
+    // LazyColumn 实际进入槽位的组下标（displayGroups 下标）。收起态的折叠区间只留首组（画折叠头），
+    // 其余组直接不进列表：留成空 item 的话 spacedBy 照样按槽位加间距，折叠头下会凭空多出空白。
+    val renderedGroupIndices by remember(displayGroups, foldRangeByIndex) {
+        derivedStateOf {
+            displayGroups.indices.filter { i ->
+                val fold = foldRangeByIndex.getOrNull(i)
+                fold == null || i == fold.fromIndex || scrollState.turnFoldExpanded[fold.key] == true
+            }
+        }
+    }
     // 右侧轮次导航条的锚点：只拿**用户消息**当一轮的起点（AI 的工具调用/思考不构成一轮）。
     //
     // OpenX 一次性加载会话全部消息（无分页），所以直接从 displayGroups 算出即可，
     // 不需要再加一条轻量投影查询。
     // 压缩锚点与旧摘要行同样是 USER 角色，但它们不是用户发出的内容，排除。
-    val turnMarkers = remember(displayGroups) {
-        displayGroups.mapIndexedNotNull { index, g ->
+    val turnMarkers = remember(displayGroups, renderedGroupIndices) {
+        renderedGroupIndices.mapIndexedNotNull { slot, groupIndex ->
+            val g = displayGroups[groupIndex]
             if (g is MsgGroup.Single && g.msg.role == MessageRole.USER) {
                 val c = g.msg.content
                 if (c == COMPACTION_MARKER || c.startsWith(SUMMARY_PREFIX)) {
@@ -764,7 +775,7 @@ fun AgentConsoleScreen(
                         messageId = g.msg.id,
                         time = g.msg.time,
                         preview = turnMarkerPreview(c),
-                        groupIndex = index
+                        slotIndex = slot
                     )
                 }
             } else null
@@ -777,7 +788,7 @@ fun AgentConsoleScreen(
             val first = listState.firstVisibleItemIndex
             var idx = 0
             for (i in turnMarkers.indices) {
-                if (turnMarkers[i].groupIndex <= first) idx = i else break
+                if (turnMarkers[i].slotIndex <= first) idx = i else break
             }
             idx
         }
@@ -799,8 +810,8 @@ fun AgentConsoleScreen(
                 (lastVisible.offset + lastVisible.size) <= info.viewportEndOffset + 4
         }
     }
-    // LazyColumn 里的真实最后一项下标。
-    fun lastContentIndex(): Int = displayGroups.size - 1
+    // LazyColumn 里的真实最后一项下标（按实际渲染的槽位数算，收起态折叠区间不占槽位）。
+    fun lastContentIndex(): Int = renderedGroupIndices.size - 1
     // 「快速到底」按钮可见性：用户上翻（userPulledUp）**且**距底部超过屏幕高度 30% 才显示。
     // 不用 isAtBottom 做时间防抖——它在流式贴底期间高频 true/false 抖动（内容每 ~150ms 增长、
     // 程序每 ~80ms 校准），任何有限防抖都可能被一次较长的抖动脉冲击穿、按钮一闪一隐。
@@ -835,7 +846,7 @@ fun AgentConsoleScreen(
     // 搜索命中后的跳转：切到目标会话后消息异步加载，待目标消息出现在列表里再滚动定位；
     // 命中后短暂高亮该气泡，3 秒后自动取消。
     val pendingJump = uiState.pendingMessageJump
-    LaunchedEffect(pendingJump, displayGroups, uiState.currentConversationId) {
+    LaunchedEffect(pendingJump, displayGroups, renderedGroupIndices, uiState.currentConversationId) {
         if (pendingJump == null) return@LaunchedEffect
         if (pendingJump.conversationId != uiState.currentConversationId) return@LaunchedEffect
         val targetId = pendingJump.messageId
@@ -846,9 +857,14 @@ fun AgentConsoleScreen(
                 is MsgGroup.Thinking -> g.msgId == targetId
             }
         }
-        if (idx >= 0) {
+        // 收起态被折叠的中间组没有槽位，退到所属折叠头（首个中间组）的槽位。
+        val slot = if (idx < 0) -1 else renderedGroupIndices.indexOf(idx).let { hit ->
+            if (hit >= 0) hit else foldRangeByIndex.getOrNull(idx)
+                ?.let { renderedGroupIndices.indexOf(it.fromIndex) } ?: -1
+        }
+        if (slot >= 0) {
             // 目标上方留一个 item 作为上下文
-            val scrollTo = (idx - 1).coerceAtLeast(0)
+            val scrollTo = (slot - 1).coerceAtLeast(0)
             withFrameNanos { }
             listState.scrollToItem(scrollTo, 0)
             scrollState.userPulledUp = true
@@ -1448,29 +1464,27 @@ fun AgentConsoleScreen(
                         // ── 单一平铺列表 折叠原文 / 压缩卡 / 保留尾部 ──
                         // 位置全部由库里的 `seq`（会话内单调显示序）决定，UI 不再自己排序。
                         itemsIndexed(
-                            displayGroups,
-                            key = { _, group -> group.key },
-                            contentType = { _, group ->
-                                when (group) {
+                            renderedGroupIndices,
+                            key = { _, groupIndex -> displayGroups[groupIndex].key },
+                            contentType = { _, groupIndex ->
+                                when (displayGroups[groupIndex]) {
                                     is MsgGroup.Single -> "message"
                                     is MsgGroup.Thinking -> "thinking"
                                     else -> "toolGroup"
                                 }
                             }
-                        ) { index, group ->
+                        ) { _, groupIndex ->
                             val ctx = LocalContext.current
-                            // 已完成轮次中间过程折叠：收起态只在首个中间组画折叠头、其余组跳过渲染；
+                            val group = displayGroups[groupIndex]
+                            // 已完成轮次中间过程折叠：收起态折叠区间只有首组进列表，在其中画折叠头；
                             // 展开态画折叠头 + 正文，其余组照常画正文。
-                            val fold = foldRangeByIndex.getOrNull(index)
+                            val fold = foldRangeByIndex.getOrNull(groupIndex)
                             val foldExpanded = fold != null && scrollState.turnFoldExpanded[fold.key] == true
-                            if (fold != null && !foldExpanded && index != fold.fromIndex) {
-                                return@itemsIndexed
-                            }
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                if (fold != null && index == fold.fromIndex) {
+                                if (fold != null && groupIndex == fold.fromIndex) {
                                     TurnFoldHeader(
                                         durationMs = fold.durationMs,
                                         expanded = foldExpanded,
@@ -1786,7 +1800,7 @@ fun AgentConsoleScreen(
                     onSeek = { marker ->
                         // 跳走即退出贴底跟随，否则运行中的跟随逻辑会把视口拉回底部。
                         scrollState.userPulledUp = true
-                        scope.launch { listState.scrollToItem(marker.groupIndex, 0) }
+                        scope.launch { listState.scrollToItem(marker.slotIndex, 0) }
                     },
                     modifier = Modifier.fillMaxSize().zIndex(2f)
                 )

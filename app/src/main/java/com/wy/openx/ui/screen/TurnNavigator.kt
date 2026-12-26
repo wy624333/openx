@@ -104,14 +104,14 @@ private val PreviewMaxWidth = 208.dp
 /**
  * 导航条里的一轮用户消息。
  *
- * @property groupIndex 它在 `displayGroups` 里的下标——跳转直接 `scrollToItem` 用它，
- *   不必再按 id 反查（会话很长时反查是 O(n)）。
+ * @property slotIndex 它在 LazyColumn 里的槽位下标——跳转直接 `scrollToItem` 用它，
+ *   不必再按 id 反查（会话很长时反查是 O(n)）。收起态被折叠的组不占槽位，按实际槽位算。
  */
 internal data class TurnMarker(
     val messageId: Long,
     val time: String,
     val preview: String,
-    val groupIndex: Int,
+    val slotIndex: Int,
 )
 
 /** 预览文案：正文去掉换行后的前 [PREVIEW_CHARS] 个字符。 */
