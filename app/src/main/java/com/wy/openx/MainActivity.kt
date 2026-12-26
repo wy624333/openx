@@ -109,6 +109,8 @@ class MainActivity : ComponentActivity() {
             val vm: MainViewModel = viewModel()
             val chatScrollState = remember { com.wy.openx.ui.screen.ChatScrollState() }
             var showCommandPalette by remember { mutableStateOf(false) }
+            // 竖屏从设置页按返回回到聊天页时，重新打开侧边栏（对齐 AiCode 设置页返回行为）
+            var reopenDrawerOnBack by remember { mutableStateOf(false) }
             var showOnboarding by remember {
                 mutableStateOf(!com.wy.openx.ui.screen.OnboardingStore.isDone(this@MainActivity))
             }
@@ -185,6 +187,8 @@ class MainActivity : ComponentActivity() {
                 AppBackgroundLayer(spec = bgSpec, fallbackColor = BgPrimary)
 
                 val activity = LocalContext.current as? Activity
+                val isLandscape =
+                    LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
                 BackHandler(enabled = vm.screen == AppScreen.Console) {
                     activity?.moveTaskToBack(true)
                 }
@@ -195,12 +199,15 @@ class MainActivity : ComponentActivity() {
                         AppScreen.TokenStats, AppScreen.Logs, AppScreen.Preferences,
                         AppScreen.Permissions, AppScreen.StorageUsage, AppScreen.Prompts,
                         AppScreen.About -> vm.backToSettings()
+                        AppScreen.Settings -> {
+                            // 竖屏返回聊天页时重新打开侧边栏（上一级）；横屏侧栏常驻无需处理。
+                            if (!isLandscape) reopenDrawerOnBack = true
+                            vm.openConsole()
+                        }
                         else -> vm.openConsole()
                     }
                 }
 
-                val isLandscape =
-                    LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
                 val page = vm.screen
                 // 需求3：横屏时子页面不整屏接管，而是塞进聊天页左栏（右栏恒为聊天页）；
                 //       竖屏维持原有的整屏切换。判定只看方向，与两栏布局的触发条件一致。
@@ -316,6 +323,9 @@ onToggleTasksExpanded = { vm.toggleTasksExpanded() },
                             onDismissRateLimitWarning = { vm.dismissRateLimitWarning() },
                             onKeepParallel = { vm.keepParallelToolCalls() },
                             onDisableParallelToolCalls = { vm.disableParallelToolCalls() },
+                            openDrawerOnEnter = reopenDrawerOnBack,
+                            onOpenDrawerHandled = { reopenDrawerOnBack = false },
+                            onNavigateFromDrawer = { reopenDrawerOnBack = true },
                             leftPageContent = { AppPageHost(vm, page) { finishAffinity() } }
                         )
                     }

@@ -100,7 +100,9 @@ data class ProviderCallContext(
      * 会话级模型下各会话窗口可能差几倍，就地压缩阈值必须随请求走；
      * 那个全局槽并发时会被另一个会话覆盖，拿它判定会「该压不压 / 提前压缩」。
      */
-    val contextWindowTokens: Int = 0
+    val contextWindowTokens: Int = 0,
+    /** 工具调用参数流式到达时的预览回调：(工具名, 已到达的参数前缀)。 */
+    val onToolPreview: ((String, String) -> Unit)? = null
 )
 
 /**
@@ -207,6 +209,7 @@ class ChatRepository {
 
 硬性要求：
 - 不得缩小或放弃原目标，也不得自作主张扩大范围（额外重构、加新功能）。
+- 每轮都必须有实际行动：直接调用工具推进任务，不要只回一句计划或「好的，我来做」就收尾。
 - 结论以真实证据为准（文件内容、命令输出、测试结果），不靠「应该可以了」的推测。
 - 需要用户做决策或提供信息时，必须调用 `ask_user` 工具提问（本轮会挂起等你回答），
   **不要**只在正文里写一句「请确认」就收尾——那样持续模式会以为你还没做完而继续空转。
@@ -632,6 +635,8 @@ class ChatRepository {
     /** SSE 解析累积器：一次流式尝试的正文/工具调用/用量/finish_reason。 */
     private class SseAcc {
         val fullText = StringBuilder()
+        var previewToolName: String = ""
+        var previewToolArgsLen: Int = 0
         /** 纯思考内容（不含 <thinking> 包裹），用于 DeepSeek 等模型的 reasoning_content 回传。 */
         val reasoningText = StringBuilder()
         /** 仅累计 content 增量（不含注入的 <thinking> 标签），用于 XML 工具调用抑制与展示。 */
@@ -653,6 +658,10 @@ class ChatRepository {
         var gotFirstByte = false
         var thinkingStarted = false
         var thinkingClosed = false
+        /** 思考残段泄漏探测状态：0=待判定，1=疑似缓冲，2=已定案。 */
+        var residualState = 0
+        val residualProbe = StringBuilder()
+        val residualBuf = StringBuilder()
         /**
          * content 流中模型自带的 `<thinking>/<think>` 块剥离器。
          * 模型 会把思考同时写进 reasoning_content 和 content 的 <thinking> 块
@@ -703,76 +712,127 @@ class ChatRepository {
      * `<thinking>...</thinking>` / `<think>...</think>` 整体剥掉，只保留块外的正文。
      * 标记可能跨 SSE 分片（如 `<thinking` 与 `>` 分两次到达），故用暂扣缓冲做状态机识别。
      */
-    private class ContentThinkingFilter {
+    internal class ContentThinkingFilter {
         private val pending = StringBuilder()
+        private var fence = false
+        private var inline = false
         private var inThinking = false
         /** 剥掉的思考文本（当前仅用于日志/诊断，不回填展示——reasoning_content 已负责展示）。 */
         val strippedThinking = StringBuilder()
 
         private companion object {
-            val OPENS = listOf("<thinking>", "<think>")
-            val CLOSES = listOf("</thinking>", "</think>")
+            val THINK_TAG = Regex("<(/?)(think(?:ing)?(?::[A-Za-z0-9_\\-]*)?)>")
         }
 
         /** 喂入一个 content 分片，返回剥离 thinking 块后的正文（可能为空）。 */
         fun feed(chunk: String): String {
             pending.append(chunk)
+            return drain(final = false)
+        }
+
+        /** 流结束时冲刷暂存的尾部（可能停在标签/反引号前缀上）。 */
+        fun flush(): String = drain(final = true)
+
+        private fun drain(final: Boolean): String {
             val out = StringBuilder()
-            while (pending.isNotEmpty()) {
-                if (!inThinking) {
-                    val hit = earliest(pending, OPENS)
-                    if (hit != null) {
-                        out.append(pending, 0, hit.first)
-                        pending.delete(0, hit.first + hit.second)
-                        inThinking = true
-                    } else {
-                        val keep = longestSuffixPrefix(pending, OPENS)
-                        val cut = pending.length - keep
-                        if (cut > 0) { out.append(pending, 0, cut); pending.delete(0, cut) }
-                        break
+            var i = 0
+            val n = pending.length
+            while (i < n) {
+                val c = pending[i]
+                if (c == '`') {
+                    var j = i
+                    while (j < n && pending[j] == '`') j++
+                    if (j == n && !final) break
+                    val run = j - i
+                    if (run >= 3) {
+                        fence = !fence
+                        if (!fence) inline = false
+                    } else if (!fence) {
+                        inline = !inline
                     }
-                } else {
-                    val hit = earliest(pending, CLOSES)
-                    if (hit != null) {
-                        strippedThinking.append(pending, 0, hit.first)
-                        pending.delete(0, hit.first + hit.second)
-                        inThinking = false
-                    } else {
-                        val keep = longestSuffixPrefix(pending, CLOSES)
-                        val cut = pending.length - keep
-                        if (cut > 0) { strippedThinking.append(pending, 0, cut); pending.delete(0, cut) }
-                        break
-                    }
+                    appendText(out, pending, i, j)
+                    i = j
+                    continue
                 }
+                if (c == '\n') {
+                    if (!fence) inline = false
+                    appendText(out, pending, i, i + 1)
+                    i++
+                    continue
+                }
+                if (c == '<' && !fence && !inline) {
+                    val m = THINK_TAG.find(pending, i)?.takeIf { it.range.first == i }
+                    if (m != null) {
+                        val closing = m.groupValues[1] == "/"
+                        val end = m.range.last + 1
+                        if (inThinking) {
+                            if (closing) {
+                                if (end >= n && !final) break
+                                if (end < n && pending[end] == '`') {
+                                    // 反引号未配平时的字面量标签（如 `</thinking>` 的引号错位）不当作闭合。
+                                    appendText(out, pending, i, end)
+                                    i = end
+                                    continue
+                                }
+                                inThinking = false
+                                i = end
+                                continue
+                            }
+                            appendText(out, pending, i, end)
+                            i = end
+                            continue
+                        }
+                        if (closing) {
+                            i = end
+                            continue
+                        }
+                        inThinking = true
+                        i = end
+                        continue
+                    }
+                    if (!final && couldBeTagPrefix(pending, i)) break
+                    appendText(out, pending, i, i + 1)
+                    i++
+                    continue
+                }
+                appendText(out, pending, i, i + 1)
+                i++
+            }
+            if (i > 0) pending.delete(0, i)
+            if (final && pending.isNotEmpty()) {
+                appendText(out, pending, 0, pending.length)
+                pending.setLength(0)
             }
             return out.toString()
         }
 
-        /** 在 [buf] 中找任一标记的最早完整出现位置，返回 (index, len) 或 null。 */
-        private fun earliest(buf: StringBuilder, marks: List<String>): Pair<Int, Int>? {
-            var bestIdx = -1
-            var bestLen = 0
-            for (m in marks) {
-                val i = buf.indexOf(m)
-                if (i >= 0 && (bestIdx < 0 || i < bestIdx)) { bestIdx = i; bestLen = m.length }
-            }
-            return if (bestIdx >= 0) bestIdx to bestLen else null
+        private fun appendText(out: StringBuilder, sb: CharSequence, from: Int, to: Int) {
+            if (from >= to) return
+            if (inThinking) strippedThinking.append(sb, from, to) else out.append(sb, from, to)
         }
 
-        /** [s] 结尾与某标记前缀的最长匹配长度（用于暂扣可能跨分片的标记前缀）。 */
-        private fun longestSuffixPrefix(s: CharSequence, marks: List<String>): Int {
-            var best = 0
-            for (m in marks) {
-                for (len in 1 until m.length) {
-                    if (s.length >= len && s.endsWith(m.substring(0, len))) best = maxOf(best, len)
-                }
+        /** [start] 起的剩余文本是否可能是某个合法 think 标签的前缀（跨分片时需暂扣）。 */
+        private fun couldBeTagPrefix(sb: CharSequence, start: Int): Boolean {
+            val rest = sb.subSequence(start, sb.length).toString()
+            if (rest.length <= 1) return rest == "<"
+            var j = 1
+            if (rest[j] == '/') {
+                j++
+                if (j == rest.length) return true
             }
-            return best.coerceAtMost(s.length)
+            val body = rest.substring(j)
+            if (body.isEmpty()) return true
+            if ("think".startsWith(body) || "thinking".startsWith(body)) return true
+            if (!body.startsWith("think")) return false
+            val after = body.removePrefix("think")
+            if (after.isEmpty()) return true
+            val tail = if (after.startsWith("ing")) after.removePrefix("ing") else after
+            if (tail.isEmpty()) return true
+            if (!tail.startsWith(":")) return false
+            val id = tail.substring(1)
+            return id.all { it.isLetterOrDigit() || it == '_' || it == '-' }
         }
     }
-
-    /** 抑制 XML 工具调用时保留的尾部字符数（最长标记长度减一，避免把可能的分片标记前缀漏出去）。 */
-    private val XML_MARKER_HOLDBACK = 11
 
     /** 解析单条 SSE data 行并累积到 [acc]，同时通过 [emit] 输出增量（内部包 Main 线程）。 */
     /**
@@ -800,9 +860,174 @@ class ChatRepository {
         }.getOrDefault(0)
     }
 
+    private suspend fun emitUiChunk(emit: ((String) -> Unit)?, text: String) {
+        if (text.isEmpty()) return
+        emit?.let { e -> kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { e(text) } }
+    }
+
+    private fun neutralizeThinkTags(s: String): String =
+        s.replace("<think", "<​think").replace("</think", "<​/think")
+
+    private suspend fun processBodyChunk(
+        acc: SseAcc, raw: String, emit: ((String) -> Unit)?,
+        onThinkingClosed: (() -> Unit)?
+    ) {
+        if (raw.isEmpty()) return
+        val content = if (acc.reasoningText.isNotEmpty()) acc.contentThinkingFilter.feed(raw) else raw
+        if (content.isNotEmpty()) appendContentChunk(acc, content, emit, onThinkingClosed)
+    }
+
+    private suspend fun appendContentChunk(
+        acc: SseAcc, content: String, emit: ((String) -> Unit)?,
+        onThinkingClosed: (() -> Unit)?
+    ) {
+        if (content.isEmpty()) return
+        if (acc.thinkingStarted && !acc.thinkingClosed) {
+            acc.thinkingClosed = true
+            acc.fullText.append("</thinking>")
+            emitUiChunk(emit, "</thinking>")
+            onThinkingClosed?.invoke()
+        }
+        acc.fullText.append(content)
+        acc.rawContent.append(content)
+        acc.emittedAny = true
+        // XML 工具调用抑制：模型把工具调用写成正文文本（<tool_calls><invoke ...>）时，
+        // 不能把这些标记刷进聊天页；一旦检测到标记即停止后续正文输出。
+        // 检测前仅暂扣末尾「可能构成标记前缀」的字符（通常为 0），既能避免分片到一半的
+        // 标记前缀漏出去，又不会像固定扣 11 字那样让正文尾部一等流结束才显示。
+        if (!acc.xmlSuppressed) {
+            // 只扫「上次扫过之后」的新增窗口，而不是每次都把累积正文 toString() 再全文找标记：
+            // 原写法每个 delta 都做一次全量拷贝 + 全文扫描，正文越长越慢（O(n²)），
+            // 长回复时足以拖垮流式渲染。StringBuilder.substring(start) 不拷贝前段。
+            val scanned = acc.markerScanPos
+            // 标记最长不超过 32，取一段重叠尾巴，避免分片边界把标记切成两半而漏检。
+            val scanFrom = (scanned - 32).coerceAtLeast(0)
+            val window = acc.rawContent.substring(scanFrom)
+            val foundInWindow = com.wy.openx.tools.XmlToolCallParser.firstMarkerIndex(window)
+            if (foundInWindow >= 0) {
+                val markerIdx = scanFrom + foundInWindow
+                if (markerIdx > acc.contentEmitted) {
+                    val safe = acc.rawContent.substring(acc.contentEmitted, markerIdx)
+                    if (safe.isNotEmpty()) emitUiChunk(emit, safe)
+                }
+                acc.contentEmitted = markerIdx
+                acc.xmlSuppressed = true
+            } else {
+                acc.markerScanPos = acc.rawContent.length
+                val holdback = com.wy.openx.tools.XmlToolCallParser.trailingMarkerPrefixLength(acc.rawContent)
+                val safeEnd = (acc.rawContent.length - holdback).coerceAtLeast(acc.contentEmitted)
+                if (safeEnd > acc.contentEmitted) {
+                    val safe = acc.rawContent.substring(acc.contentEmitted, safeEnd)
+                    emitUiChunk(emit, safe)
+                    acc.contentEmitted = safeEnd
+                }
+            }
+        }
+    }
+
+    private suspend fun finalizeResidual(
+        acc: SseAcc, emit: ((String) -> Unit)?,
+        onThinkingClosed: (() -> Unit)?
+    ) {
+        if (acc.residualState != 1) return
+        acc.residualState = 2
+        if (acc.residualBuf.isEmpty()) return
+        val text = neutralizeThinkTags(acc.residualBuf.toString()).let { if (it.endsWith("\n")) it else "$it\n" }
+        acc.residualBuf.setLength(0)
+        acc.fullText.append(text)
+        acc.reasoningText.append(text)
+        acc.emittedAny = true
+        emitUiChunk(emit, text)
+    }
+
+    private suspend fun settleResidual(
+        acc: SseAcc, emit: ((String) -> Unit)?,
+        onThinkingClosed: (() -> Unit)?
+    ) {
+        when (acc.residualState) {
+            1 -> finalizeResidual(acc, emit, onThinkingClosed)
+            0 -> if (acc.residualProbe.isNotEmpty()) {
+                val probe = acc.residualProbe.toString()
+                acc.residualProbe.setLength(0)
+                acc.residualState = 2
+                processBodyChunk(acc, probe, emit, onThinkingClosed)
+            }
+        }
+        val pending = acc.contentThinkingFilter.flush()
+        if (pending.isNotEmpty()) appendContentChunk(acc, pending, emit, onThinkingClosed)
+    }
+
+    /** 推理文本结尾是否停在未闭合的代码围栏或行内代码里（网关会把后续推理错发到 content）。 */
+    private fun reasoningEndsInOpenCode(s: CharSequence): Boolean {
+        var fence = false
+        var inline = false
+        var i = 0
+        val n = s.length
+        while (i < n) {
+            val c = s[i]
+            if (c == '`') {
+                var j = i
+                while (j < n && s[j] == '`') j++
+                val run = j - i
+                if (run >= 3) {
+                    fence = !fence
+                    if (!fence) inline = false
+                } else if (!fence) {
+                    inline = !inline
+                }
+                i = j
+                continue
+            }
+            if (c == '\n' && !fence) inline = false
+            i++
+        }
+        return fence || inline
+    }
+
+    private suspend fun processContentChunk(
+        acc: SseAcc, chunk: String, emit: ((String) -> Unit)?,
+        onThinkingClosed: (() -> Unit)?
+    ) {
+        if (acc.reasoningText.isEmpty()) {
+            appendContentChunk(acc, chunk, emit, onThinkingClosed)
+            return
+        }
+        when (acc.residualState) {
+            0 -> {
+                acc.residualProbe.append(chunk)
+                val probe = acc.residualProbe.toString()
+                val t = probe.trimStart()
+                if (t.length < 2) return
+                val c0 = t[0]
+                val c1 = t[1]
+                val lead = (c0 == '`' || c0 == '"') && !c1.isLetterOrDigit() && c1 != c0
+                var leak = false
+                if (lead) {
+                    val r = acc.reasoningText
+                    val tail = r.substring((r.length - 400).coerceAtLeast(0)).trimEnd()
+                    val unclosed = tail.isNotEmpty() && (
+                        tail.endsWith("`") || tail.endsWith("\"") ||
+                            tail.count { it == '`' } % 2 == 1 || tail.count { it == '\"' } % 2 == 1)
+                    leak = unclosed || reasoningEndsInOpenCode(r)
+                }
+                acc.residualProbe.setLength(0)
+                if (leak) {
+                    acc.residualState = 1
+                    acc.residualBuf.append(probe)
+                } else {
+                    acc.residualState = 2
+                    processBodyChunk(acc, probe, emit, onThinkingClosed)
+                }
+            }
+            1 -> acc.residualBuf.append(chunk)
+            else -> processBodyChunk(acc, chunk, emit, onThinkingClosed)
+        }
+    }
+
     private suspend fun handleSseObject(
         obj: JsonObject, acc: SseAcc, emit: ((String) -> Unit)?,
-        onThinkingClosed: (() -> Unit)? = null
+        onThinkingClosed: (() -> Unit)? = null,
+        onToolPreview: ((String, String) -> Unit)? = null
     ) {
         throwIfStreamError(obj)
         obj.get("usage")?.takeIf { it is JsonObject }?.asJsonObject?.let { u ->
@@ -821,12 +1046,17 @@ class ChatRepository {
             if (ctxNow > acc.contextTokens) acc.contextTokens = ctxNow
         }
         val choice = obj.getAsJsonArray("choices")?.firstOrNull()?.asJsonObject ?: return
-        choice.get("finish_reason")?.takeIf { it !is JsonNull }?.asString?.let { acc.finishReason = it }
-        val delta = choice.getAsJsonObject("delta") ?: return
+        val finishSeen = choice.get("finish_reason")?.takeIf { it !is JsonNull }?.asString
+        if (finishSeen != null) acc.finishReason = finishSeen
+        val delta = choice.getAsJsonObject("delta") ?: run {
+            if (finishSeen != null && acc.residualState == 1) finalizeResidual(acc, emit, onThinkingClosed)
+            return
+        }
 
         val reasoningEl = delta.get("reasoning") ?: delta.get("reasoning_content")
         val reasoning = reasoningEl?.let { if (it is JsonNull) null else it.asString }
         if (!reasoning.isNullOrEmpty()) {
+            if (acc.residualState == 1) finalizeResidual(acc, emit, onThinkingClosed)
             acc.streamBudget.add(reasoning)
             acc.gotFirstByte = true
             acc.reasoningText.append(reasoning)
@@ -845,54 +1075,19 @@ class ChatRepository {
         if (!rawChunk.isNullOrEmpty()) {
             acc.streamBudget.add(rawChunk)
             acc.gotFirstByte = true
-            // 当 reasoning_content 已承载思考时，剥掉 content 里模型自带的 <thinking> 块，
-            // 避免「reasoning_content 1 份 + content 里 N 份」重复显示（见 ContentThinkingFilter）。
-            val content = if (acc.reasoningText.isNotEmpty()) acc.contentThinkingFilter.feed(rawChunk) else rawChunk
-            // 剥完后若本轮全是思考、没有正文，则不触发 thinking 闭合、也不 append/emit，
-            // 但仍需继续走到下面的 tool_calls 处理（不能提前 return）。
-            if (content.isNotEmpty()) {
-                if (acc.thinkingStarted && !acc.thinkingClosed) {
-                    acc.thinkingClosed = true
-                    acc.fullText.append("</thinking>")
-                    emit?.let { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { it("</thinking>") } }
-                    onThinkingClosed?.invoke()
-                }
-                acc.fullText.append(content)
-                acc.rawContent.append(content)
-                acc.emittedAny = true
-                // XML 工具调用抑制：模型把工具调用写成正文文本（<tool_calls><invoke ...>）时，
-                // 不能把这些标记刷进聊天页；一旦检测到标记即停止后续正文输出。
-                // 检测前保留 XML_MARKER_HOLDBACK 个字符的「暂扣」，避免把分片到一半的标记前缀漏出去。
-                if (!acc.xmlSuppressed) {
-                    // 只扫「上次扫过之后」的新增窗口，而不是每次都把累积正文 toString() 再全文找标记：
-                    // 原写法每个 delta 都做一次全量拷贝 + 全文扫描，正文越长越慢（O(n²)），
-                    // 长回复时足以拖垮流式渲染。StringBuilder.substring(start) 不拷贝前段。
-                    val scanned = acc.markerScanPos
-                    // 标记最长不超过 32，取一段重叠尾巴，避免分片边界把标记切成两半而漏检。
-                    val scanFrom = (scanned - 32).coerceAtLeast(0)
-                    val window = acc.rawContent.substring(scanFrom)
-                    val foundInWindow = com.wy.openx.tools.XmlToolCallParser.firstMarkerIndex(window)
-                    if (foundInWindow >= 0) {
-                        val markerIdx = scanFrom + foundInWindow
-                        if (markerIdx > acc.contentEmitted) {
-                            val safe = acc.rawContent.substring(acc.contentEmitted, markerIdx)
-                            if (safe.isNotEmpty()) emit?.let { e -> kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { e(safe) } }
-                        }
-                        acc.contentEmitted = markerIdx
-                        acc.xmlSuppressed = true
-                    } else {
-                        acc.markerScanPos = acc.rawContent.length
-                        val safeEnd = (acc.rawContent.length - XML_MARKER_HOLDBACK).coerceAtLeast(acc.contentEmitted)
-                        if (safeEnd > acc.contentEmitted) {
-                            val safe = acc.rawContent.substring(acc.contentEmitted, safeEnd)
-                            emit?.let { e -> kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { e(safe) } }
-                            acc.contentEmitted = safeEnd
-                        }
-                    }
-                }
-            }
+            // 先走残段判定（基于原始 content），正文分支再经 ContentThinkingFilter 剥离重复思考块。
+            processContentChunk(acc, rawChunk, emit, onThinkingClosed)
         }
         delta.getAsJsonArray("tool_calls")?.let { tcArr ->
+            if (acc.residualState == 1) finalizeResidual(acc, emit, onThinkingClosed)
+            // 模型思考完直接进入工具调用（没有正文）时，思考段以首个 tool_calls 增量闭合，
+            // 否则 UI 的思考计时会一直延续到工具真正开始执行。
+            if (acc.thinkingStarted && !acc.thinkingClosed) {
+                acc.thinkingClosed = true
+                acc.fullText.append("</thinking>")
+                emitUiChunk(emit, "</thinking>")
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { onThinkingClosed?.invoke() }
+            }
             acc.hasToolCalls = true
             for (e in tcArr) {
                 val o = e.asJsonObject; val idx = o.get("index")?.asDouble?.toInt() ?: 0
@@ -909,7 +1104,24 @@ class ChatRepository {
                     index = idx, id = newId,
                     function = com.wy.openx.tools.ToolCallDeltaFunction(name = newName, arguments = newArgs))
             }
+            emitToolPreview(acc, onToolPreview)
         }
+        if (finishSeen != null && acc.residualState == 1) finalizeResidual(acc, emit, onThinkingClosed)
+    }
+
+    /** 工具调用名/参数前缀有变化时节流上报预览：首个工具优先，参数最多截取 512 字符、每增 32 字符更新一次。 */
+    private suspend fun emitToolPreview(acc: SseAcc, onToolPreview: ((String, String) -> Unit)?) {
+        if (onToolPreview == null) return
+        val tc = acc.toolAcc[0] ?: acc.toolAcc.values.firstOrNull { !it.function?.name.isNullOrEmpty() } ?: return
+        val name = tc.function?.name?.takeIf { it.isNotEmpty() } ?: return
+        val args = tc.function?.arguments.orEmpty()
+        val capped = if (args.length > 512) args.substring(0, 512) else args
+        val nameChanged = name != acc.previewToolName
+        val firstArgs = acc.previewToolArgsLen == 0 && capped.isNotEmpty()
+        if (!nameChanged && !firstArgs && capped.length < acc.previewToolArgsLen + 32) return
+        acc.previewToolName = name
+        acc.previewToolArgsLen = capped.length
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { onToolPreview(name, capped) }
     }
 
     /** 单次 SSE 尝试：建请求 → 执行 → 首字节看门狗 → 逐行读取解析。失败抛异常由外层重试。 */
@@ -949,7 +1161,7 @@ class ChatRepository {
                     if (acc.rawSse.length < 2_000_000) { acc.rawSse.append(data).append('\n') }
                     val obj = runCatching { gson.fromJson(data, JsonObject::class.java) }.getOrNull() ?: return@readSse
                     try {
-                        handleSseObject(obj, acc, emit, onThinkingClosed)
+                        handleSseObject(obj, acc, emit, onThinkingClosed, ctx.onToolPreview)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: StreamApiException) {
@@ -965,12 +1177,13 @@ class ChatRepository {
             } finally {
                 watchdog?.cancel()
                 com.wy.openx.data.log.AILogger.logResponseStream(ctx.sessionId, ctx.config?.name ?: ctx.providerId, acc.rawSse.toString(), seq)
+                settleResidual(acc, emit, onThinkingClosed)
                 if (acc.thinkingStarted && !acc.thinkingClosed) {
                     acc.thinkingClosed = true
                     acc.fullText.append("</thinking>")
                     onThinkingClosed?.invoke()
                 }
-                // 冲刷暂扣的正文尾部：非 XML 路径下，最后 XML_MARKER_HOLDBACK 个字符尚未输出，
+                // 冲刷暂扣的正文尾部：非 XML 路径下，末尾那几个暂扣字符尚未输出，
                 // 流结束时补发；XML 路径下这些是调用文本的一部分，已被抑制、不补发。
                 if (!acc.xmlSuppressed) {
                     val raw = acc.rawContent.toString()
@@ -1116,6 +1329,8 @@ class ChatRepository {
         onCacheHit: ((Boolean, Int) -> Unit)? = null,
         /** 思考段闭合回调（正文首次出现或流结束），用于 UI 及时收尾思考计时。 */
         onThinkingClosed: (() -> Unit)? = null,
+        /** 工具调用参数流式预览回调：(工具名, 参数前缀)。 */
+        onToolPreview: ((String, String) -> Unit)? = null,
         historyMessages: List<ChatMessageDto> = emptyList(),
         /** 强制使用指定提供商（如「默认模型」里的压缩/起标题专用模型，selectedModel 已就位）。null 沿用当前激活提供商。 */
         forcedProvider: com.wy.openx.data.model.AIProviderConfig? = null,
@@ -1130,7 +1345,15 @@ class ChatRepository {
         contextWindowTokens: Int = 0
     ): Result<String> {
         return try {
-            Result.success(runChat(settings, userMessage, imageBase64, tools, toolRegistry, onToolCall, onToolResult, onTokens, onContextTokens, onCompletionTokens, onStreamDelta, onToolCallRequest, onCacheHit, onThinkingClosed, historyMessages, forcedProvider, checkpointTurnId, conversationId, contextWindowTokens))
+            Result.success(runChat(
+                settings = settings, userMessage = userMessage, imageBase64 = imageBase64, tools = tools,
+                toolRegistry = toolRegistry, onToolCall = onToolCall, onToolResult = onToolResult,
+                onTokens = onTokens, onContextTokens = onContextTokens, onCompletionTokens = onCompletionTokens,
+                onStreamDelta = onStreamDelta, onToolCallRequest = onToolCallRequest, onCacheHit = onCacheHit,
+                onThinkingClosed = onThinkingClosed, onToolPreview = onToolPreview, historyMessages = historyMessages,
+                forcedProvider = forcedProvider, checkpointTurnId = checkpointTurnId,
+                conversationId = conversationId, contextWindowTokens = contextWindowTokens
+            ))
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) { Result.failure(e) }
     }
@@ -1226,6 +1449,8 @@ class ChatRepository {
         onCacheHit: ((Boolean, Int) -> Unit)? = null,
         /** 思考段闭合回调，透传给 [streamChat]。 */
         onThinkingClosed: (() -> Unit)? = null,
+        /** 工具调用参数流式预览回调：(工具名, 参数前缀)。 */
+        onToolPreview: ((String, String) -> Unit)? = null,
         historyMessages: List<ChatMessageDto>,
         forcedProvider: com.wy.openx.data.model.AIProviderConfig? = null,        checkpointTurnId: Long = 0L,
         conversationId: Long = 0L,
@@ -1264,6 +1489,7 @@ class ChatRepository {
                 // VM 显式传的值优先（主聊天路径已经是权威值）；为 0 时用 resolveCallContext
                 // 从钩子按会话取的兜底值，避免退回全局单槽。
                 if (contextWindowTokens > 0) c = c.copy(contextWindowTokens = contextWindowTokens)
+                if (onToolPreview != null) c = c.copy(onToolPreview = onToolPreview)
                 c
             }
 

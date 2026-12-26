@@ -1471,7 +1471,7 @@ private fun AddModelSheet(
     val canSave = trimmed.isNotEmpty() && !duplicate
 
     val configuration = androidx.compose.ui.platform.LocalConfiguration.current
-    val maxSheetHeight = (configuration.screenHeightDp * 0.85f).dp
+    val maxSheetHeight = (configuration.screenHeightDp * 0.72f).dp
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Panel) {
         // 整表可滚动：能力开关 + 保存按钮在窄屏/小屏上会超出弹窗高度，
@@ -1570,9 +1570,10 @@ private fun FetchModelsDialog(
     }
 
     val sheetState = rememberModalBottomSheetState()
+    val configuration = androidx.compose.ui.platform.LocalConfiguration.current
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = Panel) {
-        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+        Column(modifier = Modifier.fillMaxWidth().heightIn(max = (configuration.screenHeightDp * 0.72f).dp).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
             Text("拉取模型", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextPrimary, modifier = Modifier.padding(vertical = 8.dp))
             OutlinedTextField(
                 value = searchQuery, onValueChange = { searchQuery = it },
@@ -1633,6 +1634,7 @@ private fun FetchModelsDialog(
                         LazyColumn(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .weight(1f, fill = false)
                                 .heightIn(min = 320.dp, max = 380.dp)
                         ) {
                             items(newModels) { m ->

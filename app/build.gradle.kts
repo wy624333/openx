@@ -21,8 +21,8 @@ android {
         // 数据目录里的文件，PRoot 容器二进制将无法运行（同 Termux/AiCode 的取舍）。
         // 代价：不能上 Google Play，走内部分发。
         targetSdk = 28
-        versionCode = 112
-        versionName = "2.10.9"
+        versionCode = 113
+        versionName = "2.11.0"
         buildConfigField("Long", "BUILD_TIME", "${System.currentTimeMillis()}L")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

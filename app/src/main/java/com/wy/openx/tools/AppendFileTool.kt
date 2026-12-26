@@ -16,7 +16,7 @@ import java.io.File
  * 截断后 `arguments` 是残缺 JSON，即便宽容修复也只能得到**半截内容**——静默写出残缺文件，比报错更糟。
  *
  * 所以长文件必须**分多次调用**：首次 `writeFile` 写开头，之后用本工具追加。
- * 单次控制在几十行/几 KB，与模型的单次输出能力匹配。
+ * 单次控制在几百行以内，与模型的单次输出能力匹配（阈值见 [description]）。
  *
  * ## 与 writeFile 的分工
  * - `writeFile`：**覆盖**整个文件（或新建）。适合短文件、或明确要整体替换。
@@ -36,7 +36,7 @@ class AppendFileTool : AgentTool {
         "把内容**追加**到文件末尾（文件不存在则自动创建）。用于：长文件分多次写入（首次用 writeFile 写开头，" +
             "之后用本工具逐块追加）、往文件尾部续写日志/清单。若目标是整体覆盖文件，请用 writeFile；" +
             "局部修改请用 editFile。\n" +
-            "⚠ 单次 content 不要太大（建议 ≤ 200 行 / 8KB）：模型单次输出 token 有限，" +
+            "⚠ 单次 content 不要太大（建议 ≤ 400 行 / 16KB）：模型单次输出 token 有限，" +
             "内容越长越可能被截断成残缺 JSON。长文件请拆成多次 appendFile 调用。"
 
     override val parameters = buildToolParameters(

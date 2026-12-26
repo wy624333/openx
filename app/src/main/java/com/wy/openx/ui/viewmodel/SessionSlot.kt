@@ -235,6 +235,8 @@ class SessionSlot(val conversationId: Long) {
     var suppressQueueAutoDequeueOnce = false
     var isSending = false
     var currentToolName: String? = null
+    var streamingToolName: String? = null
+    var streamingToolArgs: String? = null
     var thinkingStartedAt = 0L
 
     /**
@@ -312,6 +314,14 @@ class SessionSlot(val conversationId: Long) {
      * 就是模型自己收尾的信号，再续跑也只会让它把「已完成」再说一遍。
      */
     var turnToolCalls: Int = 0
+
+    /**
+     * 持续模式连续「本轮未调用任何工具」的轮数。
+     *
+     * 单轮就停会让「先回一句正文、下一轮再干活」的模型直接断掉续跑，
+     * 故像目标循环的 goalEmptyTurns 一样容忍连续若干轮；有工具动作即归零。
+     */
+    var persistentEmptyTurns: Int = 0
 
     /**
      * 本轮持续模式的已续跑轮数。用户发新消息时归零，每自动续跑一轮 +1。
@@ -405,6 +415,8 @@ class SessionSlot(val conversationId: Long) {
         messageQueue = s.messageQueue
         isSending = s.isSending
         currentToolName = s.currentToolName
+        streamingToolName = s.streamingToolName
+        streamingToolArgs = s.streamingToolArgs
         thinkingStartedAt = s.thinkingStartedAt
         thinkingSegments = s.thinkingSegments
         reconnecting = s.reconnecting
@@ -436,6 +448,8 @@ class SessionSlot(val conversationId: Long) {
         messageQueue = messageQueue,
         isSending = isSending,
         currentToolName = currentToolName,
+        streamingToolName = streamingToolName,
+        streamingToolArgs = streamingToolArgs,
         thinkingStartedAt = thinkingStartedAt,
         thinkingSegments = thinkingSegments,
         reconnecting = reconnecting,

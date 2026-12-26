@@ -111,4 +111,21 @@ class XmlToolCallParserTest {
         assertEquals(120L, args.get("timeout").asLong)
         assertEquals(true, args.get("enabled").asBoolean)
     }
+
+    @Test
+    fun `普通正文末尾无需暂扣`() {
+        assertEquals(0, XmlToolCallParser.trailingMarkerPrefixLength("现在写入文件，然后检查"))
+        assertEquals(0, XmlToolCallParser.trailingMarkerPrefixLength("a < b"))
+        assertEquals(0, XmlToolCallParser.trailingMarkerPrefixLength(""))
+    }
+
+    @Test
+    fun `仅暂扣末尾可能是标记前缀的字符`() {
+        assertEquals(1, XmlToolCallParser.trailingMarkerPrefixLength("正文<"))
+        assertEquals(5, XmlToolCallParser.trailingMarkerPrefixLength("正文<tool"))
+        assertEquals(5, XmlToolCallParser.trailingMarkerPrefixLength("正文<TOOL"))
+        assertEquals(5, XmlToolCallParser.trailingMarkerPrefixLength("正文<｜｜DS"))
+        assertEquals(0, XmlToolCallParser.trailingMarkerPrefixLength("正文<toolx"))
+        assertEquals(0, XmlToolCallParser.trailingMarkerPrefixLength("正文<tool_calls>"))
+    }
 }

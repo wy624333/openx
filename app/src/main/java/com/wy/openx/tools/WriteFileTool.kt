@@ -17,8 +17,8 @@ class WriteFileTool : AgentTool {
     override val description =
         "向指定路径写入完整文件内容（覆盖整个文件，不存在则创建）。局部修改推荐使用 editFile。\n" +
             "⚠ 大文件必须分块：content 是模型输出的一部分，一次写太长会撞上输出 token 上限，" +
-            "导致参数被截断成残缺 JSON、写出半截文件。**超过约 200 行 / 8KB 时**请改用：" +
-            "首次用 writeFile 写开头（约 100~200 行），其余分多次用 appendFile 追加。"
+            "导致参数被截断成残缺 JSON、写出半截文件。**超过约 400 行 / 16KB 时**请改用：" +
+            "首次用 writeFile 写开头（约 200~400 行），其余分多次用 appendFile 追加。"
     override val parameters = buildToolParameters(
         ToolParameter("path", ParameterType.STRING, "文件路径（相对于项目目录或绝对路径）"),
         ToolParameter("content", ParameterType.STRING, "文件内容"),

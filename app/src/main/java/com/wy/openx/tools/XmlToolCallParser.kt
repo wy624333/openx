@@ -67,6 +67,34 @@ object XmlToolCallParser {
     fun hasMarker(text: String): Boolean = MARKERS.any { text.contains(it, ignoreCase = true) }
 
     /**
+     * [text] 末尾「可能是一个尚未完整到达的工具调用标记前缀」的字符数。
+     *
+     * 流式展示时只需暂扣这么多字符（通常为 0）：普通正文实时显示，只有末尾像
+     * `<tool`、`<｜｜` 这类半截标记时才等后续分片到齐后再判定是否抑制。
+     */
+    fun trailingMarkerPrefixLength(text: CharSequence): Int {
+        var best = 0
+        for (m in MARKERS) {
+            val maxLen = minOf(m.length - 1, text.length)
+            for (len in maxLen downTo 1) {
+                if (endsWithIgnoreCase(text, m, len)) {
+                    if (len > best) best = len
+                    break
+                }
+            }
+        }
+        return best
+    }
+
+    private fun endsWithIgnoreCase(text: CharSequence, marker: String, len: Int): Boolean {
+        val start = text.length - len
+        for (i in 0 until len) {
+            if (!text[start + i].equals(marker[i], ignoreCase = true)) return false
+        }
+        return true
+    }
+
+    /**
      * DSML 伪 XML → 标准标签归一（幂等，无 DSML 时原样返回）。
      * 顺序敏感：先换外壳（`｜｜DSML｜｜ calls` → `tool_calls`），否则随后的
      * `｜｜DSML｜｜ ` 剥离会把它降级成无人识别的 `<calls>` 残壳。

@@ -160,6 +160,8 @@ data class ConsoleUiState(
     val showCommandPalette: Boolean = false,
     val isSending: Boolean = false,
     val currentToolName: String? = null,
+    val streamingToolName: String? = null,
+    val streamingToolArgs: String? = null,
     // AI 开始思考的绝对时间戳（epoch millis），用于「AI 正在思考」计时在离开/返回聊天页时保持连续
     val thinkingStartedAt: Long = 0L,
     /**

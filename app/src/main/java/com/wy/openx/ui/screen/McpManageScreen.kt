@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -266,7 +267,7 @@ fun McpManageScreen(
             containerColor = Panel,
             shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
         ) {
-            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 24.dp)) {
+            Column(modifier = Modifier.fillMaxWidth().heightIn(max = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.72f).dp).padding(horizontal = 12.dp).padding(bottom = 24.dp)) {
                 Text(
                     "社区预设",
                     fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextPrimary,
@@ -278,7 +279,7 @@ fun McpManageScreen(
                     modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp)
                 )
                 LazyColumn(
-                    modifier = Modifier.fillMaxWidth().height(420.dp),
+                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 420.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp)
                 ) {
                     items(communityPresets, key = { it.name }) { preset ->

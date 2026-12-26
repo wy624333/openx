@@ -423,13 +423,13 @@ internal fun buildTruncatedWriteHint(toolName: String): String = buildString {
         "writeFile" -> append(
             "原因：content 太长，模型单次输出 token 不够。\n" +
                 "请改为**分块写入**：\n" +
-                "1. 先用 writeFile 写入文件开头（控制在约 100~200 行内）；\n" +
-                "2. 其余内容分多次用 appendFile(path, content) 追加，每次同样控制在约 100~200 行；\n" +
+                "1. 先用 writeFile 写入文件开头（控制在约 200 行内）；\n" +
+                "2. 其余内容分多次用 appendFile(path, content) 追加，每次同样控制在约 200 行；\n" +
                 "3. 每块写完后继续调 appendFile，直到写完。\n" +
-                "不要再用 writeFile 一次性写整个大文件。"
+                "若仍被截断，把每块再减半。不要再用 writeFile 一次性写整个大文件。"
         )
         "appendFile" -> append(
-            "原因：本次 content 太长。请把这一次的上限再拆小（约 100~200 行 / 8KB），" +
+            "原因：本次 content 太长。请把这一次的上限再拆小（约 200 行 / 8KB，比上次少一半），" +
                 "多调用几次 appendFile 追加即可。"
         )
         "editFile", "batch_edit", "batch_replace" -> append(

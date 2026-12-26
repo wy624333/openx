@@ -25,10 +25,12 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
@@ -281,6 +283,7 @@ fun BrowserScreen(
 
     // 多标签页管理抽屉
     if (showTabsSheet) {
+        val tabsMaxHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.72f).dp
         ModalBottomSheet(
             onDismissRequest = { showTabsSheet = false },
             sheetState = sheetState,
@@ -289,6 +292,7 @@ fun BrowserScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = tabsMaxHeight)
                     .padding(horizontal = 16.dp)
                     .padding(bottom = 24.dp)
             ) {
@@ -318,7 +322,7 @@ fun BrowserScreen(
                 }
 
                 LazyColumn(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(state.tabs, key = { it.id }) { tab ->
@@ -998,6 +1002,7 @@ private fun FavoritesSheet(
     onRemove: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val maxSheetHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.72f).dp
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -1006,6 +1011,7 @@ private fun FavoritesSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = maxSheetHeight)
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp)
         ) {
@@ -1029,7 +1035,7 @@ private fun FavoritesSheet(
                     )
                 }
             } else {
-                LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
+                LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 420.dp)) {
                     items(favorites, key = { it.url }) { fav ->
                         Row(
                             modifier = Modifier
@@ -1091,6 +1097,7 @@ private fun UaOptionSheet(
     onSelect: (String, String?) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val maxSheetHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.72f).dp
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -1099,6 +1106,8 @@ private fun UaOptionSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = maxSheetHeight)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp)
         ) {
@@ -1231,6 +1240,7 @@ private fun HistorySheet(
     onDismiss: () -> Unit
 ) {
     var confirmClear by remember { mutableStateOf(false) }
+    val maxSheetHeight = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp * 0.72f).dp
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -1239,6 +1249,7 @@ private fun HistorySheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = maxSheetHeight)
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp)
         ) {
@@ -1272,7 +1283,7 @@ private fun HistorySheet(
                     )
                 }
             } else {
-                LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
+                LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f, fill = false).heightIn(max = 420.dp)) {
                     items(history, key = { it.url }) { entry ->
                         Row(
                             modifier = Modifier

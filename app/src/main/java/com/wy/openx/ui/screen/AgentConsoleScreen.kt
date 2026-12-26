@@ -568,6 +568,11 @@ fun AgentConsoleScreen(
     onKeepParallel: () -> Unit = {},
     /** 同一提示窗里的「改为串行」：关掉「并行执行批内工具」并落盘。 */
     onDisableParallelToolCalls: () -> Unit = {},
+    /** 竖屏从设置页按返回回到聊天页时，重新打开历史侧边栏（对齐 AiCode）。 */
+    openDrawerOnEnter: Boolean = false,
+    onOpenDrawerHandled: () -> Unit = {},
+    /** 从侧边栏进入其他页面时标记来源，这样返回到聊天页时会重新打开侧边栏。 */
+    onNavigateFromDrawer: () -> Unit = {},
     leftPageContent: @Composable () -> Unit = {}
 ) {
     // 语音回合 / 「自动朗读」开关 → 回复结束后播报（细节见该函数）
@@ -656,6 +661,14 @@ fun AgentConsoleScreen(
     // 现算的代价可忽略（一次 lastOrNull/字段读），且 groups 本来就把 uiState.messages
     // 当 remember key，不会因此多重建。
     val lastMsg = uiState.messages.lastSettledOrNull()
+    // 运行中工具的参数（取未完成工具占位消息）：状态胶囊据此显示「正在写入 pe.md」。
+    val runningToolArgs = remember(uiState.messages) {
+        uiState.messages.lastOrNull {
+            it.role == MessageRole.ASSISTANT && it.toolName != null && it.toolResult == null
+        }?.toolArguments
+    }
+    val indicatorToolName = currentToolName ?: uiState.streamingToolName
+    val indicatorToolArgs = if (currentToolName != null) runningToolArgs else (uiState.streamingToolArgs ?: runningToolArgs)
     val streamingMsgId = if (
         uiState.isSending && lastMsg != null &&
         lastMsg.role == MessageRole.ASSISTANT && lastMsg.toolName == null
@@ -727,6 +740,13 @@ fun AgentConsoleScreen(
     }
     val displayGroups = remember(visibleMessages, streamingMsgId, uiState.thinkingSegments) {
         groupMessages(visibleMessages, streamingMsgId, uiState.thinkingSegments)
+    }
+    // 已完成轮次的过程折叠区间（下标对应 displayGroups）。
+    val foldRangeByIndex = remember(displayGroups, uiState.isSending, streamingMsgId) {
+        val ranges = computeTurnFoldRanges(displayGroups, uiState.isSending, streamingMsgId)
+        val arr = arrayOfNulls<TurnFoldRange>(displayGroups.size)
+        for (r in ranges) for (i in r.fromIndex..r.toIndex) arr[i] = r
+        arr
     }
     // 右侧轮次导航条的锚点：只拿**用户消息**当一轮的起点（AI 的工具调用/思考不构成一轮）。
     //
@@ -1006,6 +1026,13 @@ fun AgentConsoleScreen(
     LaunchedEffect(leftPage) {
         if (leftPage) landscapePaneCollapsed = false
     }
+    // 从侧边栏返回：重新打开侧边栏，回到进入前的上一级。
+    LaunchedEffect(openDrawerOnEnter) {
+        if (openDrawerOnEnter) {
+            if (!isLandscape) drawerState.open()
+            onOpenDrawerHandled()
+        }
+    }
 
     // 键盘弹出/收起会改变消息列表的视口高度：滚动偏移不变，底部那几行就被输入框盖住。
     // 流式期间由下面 isSending 的校准循环兜住了（所以「AI 回复中弹键盘」是正常的），
@@ -1071,6 +1098,7 @@ fun AgentConsoleScreen(
                 scope.launch { drawerState.close() }
             },
             onOpenSettings = {
+                onNavigateFromDrawer()
                 onOpenSettings()
                 scope.launch { drawerState.close() }
             },
@@ -1088,27 +1116,33 @@ fun AgentConsoleScreen(
                 if (archived) showArchiveConfirmDialog = id else onToggleArchive(id, false)
             },
             onOpenHistory = {
+                onNavigateFromDrawer()
                 onOpenHistory()
                 scope.launch { drawerState.close() }
             },
             onOpenMemoryManage = {
+                onNavigateFromDrawer()
                 onExecuteCommand("/memory")
                 scope.launch { drawerState.close() }
             },
             onOpenMcpManage = {
+                onNavigateFromDrawer()
                 onExecuteCommand("/mcp")
                 scope.launch { drawerState.close() }
             },
             onOpenSkillManage = {
+                onNavigateFromDrawer()
                 onExecuteCommand("/skills")
                 scope.launch { drawerState.close() }
             },
             onOpenWorkflow = {
+                onNavigateFromDrawer()
                 onOpenWorkflow()
                 scope.launch { drawerState.close() }
             },
             // [PLUGIN-MOD]
             onOpenPluginManage = {
+                onNavigateFromDrawer()
                 onExecuteCommand("/plugins")
                 scope.launch { drawerState.close() }
             },
@@ -1120,6 +1154,7 @@ fun AgentConsoleScreen(
                 onPluginQuickAction(action)
             },
             onOpenPluginById = { id ->
+                onNavigateFromDrawer()
                 scope.launch { drawerState.close() }
                 onOpenPluginById(id)
             },
@@ -1130,6 +1165,7 @@ fun AgentConsoleScreen(
             browseFileSystem = browseFileSystem,
             remoteConnection = connectedRemote,
             onOpenFileInBrowser = { path ->
+                onNavigateFromDrawer()
                 onOpenFileInBrowser(path)
                 scope.launch { drawerState.close() }
             },
@@ -1411,145 +1447,173 @@ fun AgentConsoleScreen(
                     ) {
                         // ── 单一平铺列表 折叠原文 / 压缩卡 / 保留尾部 ──
                         // 位置全部由库里的 `seq`（会话内单调显示序）决定，UI 不再自己排序。
-                        items(
+                        itemsIndexed(
                             displayGroups,
-                            key = { it.key },
-                            contentType = {
-                                when (it) {
+                            key = { _, group -> group.key },
+                            contentType = { _, group ->
+                                when (group) {
                                     is MsgGroup.Single -> "message"
                                     is MsgGroup.Thinking -> "thinking"
                                     else -> "toolGroup"
                                 }
                             }
-                        ) { group ->
+                        ) { index, group ->
                             val ctx = LocalContext.current
-                            when (group) {
-                                is MsgGroup.Single -> {
-                                    val msg = group.msg
-                                    // 压缩锚点行本身不渲染成气泡——它的位置就是压缩卡的位置。
-                                    // 卡片上方那条分割线由 [CompactionSummaryBlock] 自带。
-                                    // 注意读的是 **visibleMessages 侧的全量配对表**：二次压缩后
-                                    // 上一次的 marker 已折进折叠区，卡片仍要显示在原处。
-                                    compactionSummaryByMarker[msg.id]?.let { (_, text) ->
-                                        CompactionSummaryBlock(summary = text)
-                                        return@items
-                                    }
-                                    // marker **无条件**不渲染
-                                    // 它的作用只是给紧随其后的摘要当位置锚点。若配对失败（摘要进了折叠区、
-                                    // 或二次压缩后只剩 marker），落到下面就会被当成普通气泡，
-                                    // 用户看到一条内容为「[上下文已压缩]」的怪消息。
-                                    if (msg.content == COMPACTION_MARKER) return@items
-                                    // 升级前的旧摘要行（`[对话摘要]…`）同样渲染成卡片，
-                                    // 免得老会话里出现「一张卡 + 一行裸文字」两种样式。
-                                    if (msg.content.startsWith(SUMMARY_PREFIX)) {
-                                        CompactionSummaryBlock(
-                                            summary = msg.content.removePrefix(SUMMARY_PREFIX).trim()
-                                        )
-                                        return@items
-                                    }
-                                    // 压缩前的历史原文：**用普通消息气泡渲染**，与压缩前完全一致
-                                    // 展示层根本不区分 isCompacted）。
-                                    // 压缩的唯一可见产物是那条「上下文已压缩」卡片，**消息结构不变**：
-                                    // 上面是压缩前的老消息、中间一条横线 + 卡片、下面是压缩后的新对话。
-                                    //
-                                    // 刻意不再有「已折叠」专用样式，也不给消息挂「从这轮重新开始」按钮：
-                                    // 那会让被压缩的消息变成另一种东西，等于压缩一次就把历史改了样。
-                                    // （它们只是 folded=1、不参与模型请求，渲染路径与普通消息完全相同。）
-                                    ClaudeMessageBubble(
-                                        msg = msg.toLegacy(),
-                                        msgId = msg.id,
-                                        highlighted = msg.id == highlightMessageId,
-                                        streaming = msg.id == streamingMsgId,
-                                        // 横屏右栏只有 2/3 屏宽、可视高度又小，字号整体降一档，
-                                        // 避免少量文字就把消息区撑满（用户设置仍生效，只是封顶下调）。
+                            // 已完成轮次中间过程折叠：收起态只在首个中间组画折叠头、其余组跳过渲染；
+                            // 展开态画折叠头 + 正文，其余组照常画正文。
+                            val fold = foldRangeByIndex.getOrNull(index)
+                            val foldExpanded = fold != null && scrollState.turnFoldExpanded[fold.key] == true
+                            if (fold != null && !foldExpanded && index != fold.fromIndex) {
+                                return@itemsIndexed
+                            }
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (fold != null && index == fold.fromIndex) {
+                                    TurnFoldHeader(
+                                        durationMs = fold.durationMs,
+                                        expanded = foldExpanded,
                                         fontSize = when (uiState.settings.fontSize) {
                                             "small" -> if (isLandscape) 12.sp else 13.sp
                                             "large" -> if (isLandscape) 15.sp else 17.sp
-                                            // 自定义档是用户精确调过的值，不再替他降档
                                             "custom" -> uiState.settings.fontSizeCustomSp.sp
                                             else -> if (isLandscape) 13.sp else 14.sp
                                         },
-                                        // 外观设置里的自定义聊天文本色（auto 时为 null = 跟随主题）
-                                        customTextColor = chatCustomTextColor(uiState.settings),
-                                        showTimestamp = uiState.settings.showTimestamp,
-                                        showTokenSpeed = uiState.settings.showTokenSpeed,
-                                        modelName = uiState.effectiveModel,
-                                        scrollState = scrollState,
-                                        onResend = if (msg.role == MessageRole.USER) {{ onResendMessage(msg) }} else null,
-                                        onCopy = {
-                                            val copyText = if (msg.role == MessageRole.USER) {
-                                                msg.content
-                                            } else {
-                                                ChatUtils.removeThinkingContent(msg.content)
+                                        onToggle = { scrollState.turnFoldExpanded[fold.key] = !foldExpanded }
+                                    )
+                                }
+                                if (fold == null || foldExpanded) {
+                                    when (group) {
+                                        is MsgGroup.Single -> {
+                                            val msg = group.msg
+                                            // 压缩锚点行本身不渲染成气泡——它的位置就是压缩卡的位置。
+                                            // 卡片上方那条分割线由 [CompactionSummaryBlock] 自带。
+                                            // 注意读的是 **visibleMessages 侧的全量配对表**：二次压缩后
+                                            // 上一次的 marker 已折进折叠区，卡片仍要显示在原处。
+                                                compactionSummaryByMarker[msg.id]?.let { (_, text) ->
+                                                CompactionSummaryBlock(summary = text)
+                                                return@Column
                                             }
-                                            val clip = ClipData.newPlainText("msg", copyText)
-                                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            cm.setPrimaryClip(clip)
-                                            android.widget.Toast.makeText(ctx, "已复制", android.widget.Toast.LENGTH_SHORT).show()
-                                        },
-                                        onEdit = if (msg.role == MessageRole.USER && onEditMessage != null) {{ editingMessage = msg }} else null,
-                                        onRegenerate = if (msg.role == MessageRole.ASSISTANT && onRegenerateMessage != null) {{ onRegenerateMessage() }} else null,
-                                        onDelete = if (msg.role != MessageRole.SYSTEM) {{ onDeleteMessage(msg.id) }} else null,
-                                        // 从此处新建分支：仅对已落库的非排队消息显示
-                                        onFork = onForkMessage?.takeIf {
-                                            (msg.role == MessageRole.ASSISTANT || msg.role == MessageRole.USER) && msg.id != streamingMsgId && !msg.queued
-                                        }?.let { cb -> { cb(msg) } },
-                                        onRewind = if (msg.role == MessageRole.USER) {{ rewindTarget = msg }} else null,
-                                        // 「文件:行号」链接 → 打开内置编辑器并定位该行
-                                        onOpenFileLink = { path, line ->
-                                            chatLinkTarget = path to line
-                                        },
-                                        // 气泡底部「预览」：不走编辑器，弹 WebView 渲染该文件。
-                                        // 音视频例外——它们需要包一层 <audio>/<video> 包装页，
-                                        // 裸 loadUrl 只会白屏，交给内置浏览器（那边已有包装页）。
-                                        onPreviewFile = { path ->
-                                            if (com.wy.openx.browser.BrowserPreviewFormats.mediaKind(path) != null) {
-                                                onOpenFileInBrowser(path)
-                                            } else {
-                                                chatPreviewTarget = path
+                                            // marker **无条件**不渲染
+                                            // 它的作用只是给紧随其后的摘要当位置锚点。若配对失败（摘要进了折叠区、
+                                            // 或二次压缩后只剩 marker），落到下面就会被当成普通气泡，
+                                            // 用户看到一条内容为「[上下文已压缩]」的怪消息。
+                                            if (msg.content == COMPACTION_MARKER) return@Column
+                                            // 升级前的旧摘要行（`[对话摘要]…`）同样渲染成卡片，
+                                            // 免得老会话里出现「一张卡 + 一行裸文字」两种样式。
+                                            if (msg.content.startsWith(SUMMARY_PREFIX)) {
+                                                CompactionSummaryBlock(
+                                                    summary = msg.content.removePrefix(SUMMARY_PREFIX).trim()
+                                                )
+                                                return@Column
                                             }
+                                            // 压缩前的历史原文：**用普通消息气泡渲染**，与压缩前完全一致
+                                            // 展示层根本不区分 isCompacted）。
+                                            // 压缩的唯一可见产物是那条「上下文已压缩」卡片，**消息结构不变**：
+                                            // 上面是压缩前的老消息、中间一条横线 + 卡片、下面是压缩后的新对话。
+                                            //
+                                            // 刻意不再有「已折叠」专用样式，也不给消息挂「从这轮重新开始」按钮：
+                                            // 那会让被压缩的消息变成另一种东西，等于压缩一次就把历史改了样。
+                                            // （它们只是 folded=1、不参与模型请求，渲染路径与普通消息完全相同。）
+                                            ClaudeMessageBubble(
+                                                msg = msg.toLegacy(),
+                                                msgId = msg.id,
+                                                highlighted = msg.id == highlightMessageId,
+                                                streaming = msg.id == streamingMsgId,
+                                                // 横屏右栏只有 2/3 屏宽、可视高度又小，字号整体降一档，
+                                                // 避免少量文字就把消息区撑满（用户设置仍生效，只是封顶下调）。
+                                                fontSize = when (uiState.settings.fontSize) {
+                                                    "small" -> if (isLandscape) 12.sp else 13.sp
+                                                    "large" -> if (isLandscape) 15.sp else 17.sp
+                                                    // 自定义档是用户精确调过的值，不再替他降档
+                                                    "custom" -> uiState.settings.fontSizeCustomSp.sp
+                                                    else -> if (isLandscape) 13.sp else 14.sp
+                                                },
+                                                // 外观设置里的自定义聊天文本色（auto 时为 null = 跟随主题）
+                                                customTextColor = chatCustomTextColor(uiState.settings),
+                                                showTimestamp = uiState.settings.showTimestamp,
+                                                showTokenSpeed = uiState.settings.showTokenSpeed,
+                                                modelName = uiState.effectiveModel,
+                                                scrollState = scrollState,
+                                                onResend = if (msg.role == MessageRole.USER) {{ onResendMessage(msg) }} else null,
+                                                onCopy = {
+                                                    val copyText = if (msg.role == MessageRole.USER) {
+                                                        msg.content
+                                                    } else {
+                                                        ChatUtils.removeThinkingContent(msg.content)
+                                                    }
+                                                    val clip = ClipData.newPlainText("msg", copyText)
+                                                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                    cm.setPrimaryClip(clip)
+                                                    android.widget.Toast.makeText(ctx, "已复制", android.widget.Toast.LENGTH_SHORT).show()
+                                                },
+                                                onEdit = if (msg.role == MessageRole.USER && onEditMessage != null) {{ editingMessage = msg }} else null,
+                                                onRegenerate = if (msg.role == MessageRole.ASSISTANT && onRegenerateMessage != null) {{ onRegenerateMessage() }} else null,
+                                                onDelete = if (msg.role != MessageRole.SYSTEM) {{ onDeleteMessage(msg.id) }} else null,
+                                                // 从此处新建分支：仅对已落库的非排队消息显示
+                                                onFork = onForkMessage?.takeIf {
+                                                    (msg.role == MessageRole.ASSISTANT || msg.role == MessageRole.USER) && msg.id != streamingMsgId && !msg.queued
+                                                }?.let { cb -> { cb(msg) } },
+                                                onRewind = if (msg.role == MessageRole.USER) {{ rewindTarget = msg }} else null,
+                                                // 「文件:行号」链接 → 打开内置编辑器并定位该行
+                                                onOpenFileLink = { path, line ->
+                                                    chatLinkTarget = path to line
+                                                },
+                                                // 气泡底部「预览」：不走编辑器，弹 WebView 渲染该文件。
+                                                // 音视频例外——它们需要包一层 <audio>/<video> 包装页，
+                                                // 裸 loadUrl 只会白屏，交给内置浏览器（那边已有包装页）。
+                                                onPreviewFile = { path ->
+                                                    if (com.wy.openx.browser.BrowserPreviewFormats.mediaKind(path) != null) {
+                                                        onOpenFileInBrowser(path)
+                                                    } else {
+                                                        chatPreviewTarget = path
+                                                    }
+                                                }
+                                            )
                                         }
-                                    )
+                                        is MsgGroup.Thinking -> {
+        ThinkingBlock(
+                                                content = group.content,
+                                                msgId = group.msgId,
+                                                streaming = group.streaming,
+                                                timing = group.timing,
+                                                done = group.done,
+                                                alwaysExpanded = uiState.settings.thinkingAlwaysExpanded || foldExpanded,
+                                                fontSize = when (uiState.settings.fontSize) {
+                                                    "small" -> 11.sp
+                                                    "large" -> 15.sp
+                                                    "custom" -> uiState.settings.fontSizeCustomSp.sp
+                                                    else -> 13.sp
+                                                },
+                                                scrollState = scrollState,
+                                                parentListState = listState
+                                            )
+                                        }
+                                        is MsgGroup.ToolCalls -> {
+                                            ToolCallGroup(
+                                                items = group.items,
+                                                // 横屏右栏只有 2/3 屏宽、可视高度又小，字号整体降一档，
+                                                // 避免少量文字就把消息区撑满（用户设置仍生效，只是封顶下调）。
+                                                fontSize = when (uiState.settings.fontSize) {
+                                                    "small" -> if (isLandscape) 12.sp else 13.sp
+                                                    "large" -> if (isLandscape) 15.sp else 17.sp
+                                                    "custom" -> uiState.settings.fontSizeCustomSp.sp
+                                                    else -> if (isLandscape) 13.sp else 14.sp
+                                                },
+                                                showDetails = uiState.showDetails,
+                                                onDeleteGroup = onDeleteMessage.takeIf { group.items.isNotEmpty() }?.let { { onDeleteMessage(group.items.first().id) } },
+                                                onDeleteItem = onDeleteMessage.takeIf { group.items.isNotEmpty() }?.let { { item -> onDeleteMessage(item.id) } },
+                                                isStillSending = uiState.isSending,
+                                                autoExpand = foldExpanded,
+                                                scrollState = scrollState
+                                            )
+                                        }
+                                    }
                                 }
-                                is MsgGroup.Thinking -> {
-ThinkingBlock(
-                                        content = group.content,
-                                        msgId = group.msgId,
-                                        streaming = group.streaming,
-                                        timing = group.timing,
-                                        done = group.done,
-                                        alwaysExpanded = uiState.settings.thinkingAlwaysExpanded,
-                                        fontSize = when (uiState.settings.fontSize) {
-                                            "small" -> 11.sp
-                                            "large" -> 15.sp
-                                            "custom" -> uiState.settings.fontSizeCustomSp.sp
-                                            else -> 13.sp
-                                        },
-                                        scrollState = scrollState,
-                                        parentListState = listState
-                                    )
-                                }
-                                is MsgGroup.ToolCalls -> {
-                                    ToolCallGroup(
-                                        items = group.items,
-                                        // 横屏右栏只有 2/3 屏宽、可视高度又小，字号整体降一档，
-                                        // 避免少量文字就把消息区撑满（用户设置仍生效，只是封顶下调）。
-                                        fontSize = when (uiState.settings.fontSize) {
-                                            "small" -> if (isLandscape) 12.sp else 13.sp
-                                            "large" -> if (isLandscape) 15.sp else 17.sp
-                                            "custom" -> uiState.settings.fontSizeCustomSp.sp
-                                            else -> if (isLandscape) 13.sp else 14.sp
-                                        },
-                                        showDetails = uiState.showDetails,
-                                        onDeleteGroup = onDeleteMessage.takeIf { group.items.isNotEmpty() }?.let { { onDeleteMessage(group.items.first().id) } },
-                                        onDeleteItem = onDeleteMessage.takeIf { group.items.isNotEmpty() }?.let { { item -> onDeleteMessage(item.id) } },
-                                        isStillSending = uiState.isSending,
-                                        scrollState = scrollState
-                                    )
-                                }
+                            }
                         }
                     }
-                }
                 }
                 // 「快速到底」按钮：可见性由 jumpButtonVisible 驱动（用户上翻且距底部超 30% 屏高，
                 // 见其定义处注释）。流式期间上翻同样显示，且不受 isAtBottom 抖动影响。
@@ -1758,7 +1822,8 @@ ThinkingBlock(
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 if (uiState.isSending || uiState.isCompacting) {
                                     ClaudeThinkingIndicator(
-                                        toolName = currentToolName,
+                                        toolName = indicatorToolName,
+                                        toolArgs = indicatorToolArgs,
                                         reconnecting = uiState.reconnecting,
                                         reconnectAttempt = uiState.reconnectAttempt,
                                         reconnectMax = uiState.reconnectMax,
@@ -1797,7 +1862,8 @@ ThinkingBlock(
                 // 胶囊再透明背后也只有页面底色，看不到任何消息（用户反馈「滑动不显示、不够透」）。
                 if (!isLandscape && (uiState.isSending || uiState.isCompacting)) {
                     ClaudeThinkingIndicator(
-                        toolName = currentToolName,
+                        toolName = indicatorToolName,
+                        toolArgs = indicatorToolArgs,
                         reconnecting = uiState.reconnecting,
                         reconnectAttempt = uiState.reconnectAttempt,
                         reconnectMax = uiState.reconnectMax,
@@ -4381,6 +4447,122 @@ private fun formatElapsed(tenths: Int): String {
     else "${t / 600}分${(t % 600) / 10}.${t % 10}秒"
 }
 
+/**
+ * 整轮耗时文案：不足 1 分钟保留 0.1 秒（同思考块），更长进位为「X分Y秒」，再长「X小时Y分Z秒」。
+ * 分钟级不带小数：整轮耗时本来就是粗粒度读数，再报 0.1 秒只是噪声。
+ */
+private fun formatTurnDuration(ms: Long): String {
+    val tenths = ((ms + 50) / 100).coerceAtLeast(1)
+    if (tenths < 600) return "${tenths / 10}.${tenths % 10}秒"
+    val totalSeconds = ((ms + 500) / 1000).coerceAtLeast(1)
+    return if (totalSeconds < 3600) {
+        "${totalSeconds / 60}分${totalSeconds % 60}秒"
+    } else {
+        "${totalSeconds / 3600}小时${(totalSeconds % 3600) / 60}分${totalSeconds % 60}秒"
+    }
+}
+
+/** 一轮已完成任务的中间过程在 displayGroups 里的折叠区间（含两端下标）。 */
+internal data class TurnFoldRange(
+    /** 轮首用户消息 id：展开态的稳定 key。 */
+    val key: Long,
+    val fromIndex: Int,
+    val toIndex: Int,
+    /** 本轮总耗时（轮末助手消息的 timeMs；旧消息或缺计时为 null）。 */
+    val durationMs: Long?
+)
+
+/**
+ * 找出可折叠的轮：AI 已输出最终回复（轮末是普通助手正文消息）且中间有思考或工具调用。
+ *
+ * 运行中的轮不折：仍在生成（[isSending] 且是最后一轮）、或轮内含流式消息（[streamingMsgId]）、
+ * 或以工具调用收尾（还没出最终回复）。压缩卡片/摘要/系统消息是屏障，整轮不折（不藏卡片）。
+ */
+internal fun computeTurnFoldRanges(
+    groups: List<MsgGroup>,
+    isSending: Boolean,
+    streamingMsgId: Long
+): List<TurnFoldRange> {
+    fun isRealUser(g: MsgGroup): Boolean {
+        if (g !is MsgGroup.Single) return false
+        val m = g.msg
+        return m.role == MessageRole.USER &&
+            m.content != COMPACTION_MARKER && !m.content.startsWith(SUMMARY_PREFIX)
+    }
+    fun isBarrierGroup(g: MsgGroup): Boolean {
+        if (g !is MsgGroup.Single) return false
+        val m = g.msg
+        return m.role == MessageRole.SYSTEM || m.author == "系统" || m.content == COMPACTION_MARKER ||
+            m.content.startsWith(SUMMARY_PREFIX)
+    }
+    fun isFinalReply(g: MsgGroup): Boolean {
+        if (g !is MsgGroup.Single) return false
+        val m = g.msg
+        return m.role == MessageRole.ASSISTANT && m.toolName == null && !m.isSteps &&
+            m.author != "系统" && m.content.isNotBlank()
+    }
+    fun containsStreaming(g: MsgGroup): Boolean = when (g) {
+        is MsgGroup.Single -> g.msg.id == streamingMsgId
+        is MsgGroup.Thinking -> g.msgId == streamingMsgId
+        is MsgGroup.ToolCalls -> g.items.any { it.id == streamingMsgId }
+    }
+    val starts = groups.indices.filter { isRealUser(groups[it]) }
+    if (starts.isEmpty()) return emptyList()
+    val out = ArrayList<TurnFoldRange>()
+    for ((pos, start) in starts.withIndex()) {
+        val endExclusive = starts.getOrNull(pos + 1) ?: groups.size
+        if (endExclusive <= start + 1) continue
+        if (isSending && pos == starts.size - 1) continue
+        val last = groups[endExclusive - 1]
+        if (!isFinalReply(last)) continue
+        val mid = start + 1 until endExclusive - 1
+        if (mid.isEmpty()) continue
+        if (mid.any { isBarrierGroup(groups[it]) || containsStreaming(groups[it]) }) continue
+        if (containsStreaming(last)) continue
+        if (mid.none { groups[it] is MsgGroup.Thinking || groups[it] is MsgGroup.ToolCalls }) continue
+        out.add(
+            TurnFoldRange(
+                key = (groups[start] as MsgGroup.Single).msg.id,
+                fromIndex = start + 1,
+                toIndex = endExclusive - 2,
+                durationMs = (last as MsgGroup.Single).msg.timeMs?.takeIf { it > 0 }
+            )
+        )
+    }
+    return out
+}
+
+/** 已完成轮次一行折叠头：「已完成 20分10秒 >」，点击展开/收起该轮中间过程。 */
+@Composable
+private fun TurnFoldHeader(
+    durationMs: Long?,
+    expanded: Boolean,
+    fontSize: TextUnit,
+    onToggle: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onToggle)
+            .padding(start = 2.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = if (durationMs != null) "已完成 ${formatTurnDuration(durationMs)}" else "已完成",
+            color = TextSecondary,
+            fontSize = fontSize,
+            fontWeight = FontWeight.Medium
+        )
+        Spacer(Modifier.width(4.dp))
+        Icon(
+            if (expanded) Icons.Default.KeyboardArrowDown else Icons.Default.KeyboardArrowRight,
+            contentDescription = if (expanded) "收起" else "展开",
+            tint = TextSecondary.copy(alpha = 0.6f),
+            modifier = Modifier.size(18.dp)
+        )
+    }
+}
 
 /**
  * 流式文本渲染（消息正文与思考共用）
@@ -4743,7 +4925,7 @@ private fun ThinkingBlock(
                 Spacer(Modifier.width(6.dp))
                 // 有计时才报时长：
                 // - 未结束（该段还在跑）→「正在思考（12.3秒）」
-                // - 已结束 →「思考过程用时 23.4秒」（定格值，不跳秒）
+                // - 已结束 →「思考过程 23.4秒」（定格值，不跳秒）
                 // - 无计时（历史消息）→ 只显示「思考过程」，不硬报「0秒」
                 //   （那是假数据，也让人误以为思考是瞬时的）。
                 val hasTiming = timing != null
@@ -4751,7 +4933,7 @@ private fun ThinkingBlock(
                     text = when {
                         timing == null -> "思考过程"
                         !timing.finished -> "正在思考（${formatElapsed(elapsedTenths.intValue)}）"
-                        else -> "思考过程用时 ${formatElapsed(elapsedTenths.intValue)}"
+                        else -> "思考过程 ${formatElapsed(elapsedTenths.intValue)}"
                     },
                     color = TextSecondary,
                     fontSize = fontSize,
@@ -5250,6 +5432,7 @@ private fun RequestErrorCard(
 @Composable
 private fun ClaudeThinkingIndicator(
     toolName: String? = null,
+    toolArgs: String? = null,
     reconnecting: Boolean = false,
     reconnectAttempt: Int = 0,
     reconnectMax: Int = 0,
@@ -5289,6 +5472,7 @@ private fun ClaudeThinkingIndicator(
             elapsed = ((System.currentTimeMillis() - startedAt) / 1000).toInt().coerceAtLeast(0)
         }
     }
+    val runningLabel = remember(toolName, toolArgs) { toolRunningLabel(toolName, toolArgs) }
     val toolNames = remember(toolName) {
         mapOf(
             "web_search" to "正在搜索互联网",
@@ -5338,7 +5522,13 @@ private fun ClaudeThinkingIndicator(
                 ) {
                     Box(modifier = Modifier.size(statusDotSize).clip(CircleShape).background(Accent.copy(alpha = dotAlpha)))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(toolNames[toolName] ?: "正在使用 $toolName", color = Accent, fontSize = mainSize)
+                    Text(
+                        toolNames[toolName] ?: runningLabel ?: "正在使用 $toolName",
+                        color = Accent,
+                        fontSize = mainSize,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     if (timeable) {
                         Spacer(modifier = Modifier.width(8.dp))
                         AnimatedContent(targetState = elapsed, transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(300)) }, label = "elapsed") { e ->
@@ -8022,6 +8212,32 @@ private fun toolArgHint(args: String?): String {
 
 private data class ToolCounts(val search: Int, val edit: Int, val web: Int, val command: Int, val file: Int, val other: Int)
 
+/** 运行中胶囊文案：写文件类工具带上目标文件名（「正在写入 pe.md」）；其它工具返回 null 由调用方兜底。 */
+private fun toolRunningLabel(toolName: String?, argsJson: String?): String? {
+    val verb = when (toolName) {
+        "writeFile" -> "正在写入"
+        "appendFile" -> "正在追加"
+        "editFile" -> "正在编辑"
+        else -> return null
+    }
+    val name = runningToolFileName(argsJson)
+    return if (name != null) "$verb $name" else "$verb 文件"
+}
+
+private fun runningToolFileName(argsJson: String?): String? {
+    if (argsJson.isNullOrBlank()) return null
+    val path = runCatching {
+        val o = JSONObject(argsJson)
+        sequenceOf("path", "filePath", "file").firstNotNullOfOrNull { k ->
+            o.optString(k).trim().takeIf { it.isNotEmpty() }
+        }
+    }.getOrNull() ?: Regex("\"(?:path|filePath|file)\"\\s*:\\s*\"([^\"]+)")
+        .find(argsJson)?.groupValues?.getOrNull(1)
+        ?.replace("\\/", "/")?.replace("\\\\", "\\")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: return null
+    return path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { null }
+}
+
 private fun countToolCategories(items: List<ChatMessageModel>): ToolCounts {
     var search = 0; var edit = 0; var web = 0; var command = 0; var file = 0; var other = 0
     for (call in items) {
@@ -8399,12 +8615,13 @@ private fun ToolCallGroup(
     onDeleteGroup: (() -> Unit)? = null,
     onDeleteItem: ((ChatMessageModel) -> Unit)? = null,
     isStillSending: Boolean = false,
+    autoExpand: Boolean = false,
     scrollState: ChatScrollState = ChatScrollState()
 ) {
     val hasPending = remember(items) { items.any { it.toolResult == null } }
     val groupKey = remember(items) { items.firstOrNull()?.id ?: -1L }
     var expanded by remember(groupKey) {
-        mutableStateOf(scrollState.toolGroupState[groupKey]?.expanded ?: (showDetails || hasPending))
+        mutableStateOf(scrollState.toolGroupState[groupKey]?.expanded ?: (showDetails || hasPending || autoExpand))
     }
     var userToggled by remember(groupKey) {
         mutableStateOf(scrollState.toolGroupState[groupKey]?.userToggled ?: false)
@@ -8413,13 +8630,13 @@ private fun ToolCallGroup(
     LaunchedEffect(groupKey, expanded, userToggled) {
         scrollState.toolGroupState[groupKey] = ToolGroupState(expanded, userToggled)
     }
-    // 执行中有工具时自动展开整组
-    LaunchedEffect(groupKey, hasPending, userToggled) {
-        if (hasPending && !userToggled) expanded = true
+    // 执行中有工具时自动展开整组；外层「已完成」折叠头展开时也自动展开
+    LaunchedEffect(groupKey, hasPending, userToggled, autoExpand) {
+        if (!userToggled && (hasPending || autoExpand)) expanded = true
     }
-    // 执行完 10 秒后自动折叠；用户手动打开过则该组不再自动折叠
-    LaunchedEffect(groupKey, hasPending, userToggled) {
-        if (!hasPending && !userToggled) {
+    // 执行完 10 秒后自动折叠；用户手动打开过、或外层折叠头展开时不自动折叠
+    LaunchedEffect(groupKey, hasPending, userToggled, autoExpand) {
+        if (!hasPending && !userToggled && !autoExpand) {
             kotlinx.coroutines.delay(10_000)
             if (!userToggled) expanded = false
         }
@@ -8771,6 +8988,8 @@ class ChatScrollState {
     var seenSessionLoaded = -1L
     val toolGroupState = HashMap<Long, ToolGroupState>()
     val thinkingState = HashMap<Long, ToolGroupState>()
+    /** 已完成轮次「已完成 X秒 >」折叠头的展开态（key = 轮首用户消息 id）。不落盘：重进默认折叠。 */
+    val turnFoldExpanded = androidx.compose.runtime.mutableStateMapOf<Long, Boolean>()
 
 
 }

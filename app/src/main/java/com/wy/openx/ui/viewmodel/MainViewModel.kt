@@ -220,11 +220,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // lambda 延迟读 uiState：本 init 块执行时 _uiState 尚未构造完。
         com.wy.openx.plugin.HostSessionState.register {
             val s = uiState
+            val activeTool = s.currentToolName ?: s.streamingToolName
             com.wy.openx.plugin.HostSessionSnapshot(
                 busy = s.isSending,
                 // “思考中”：整轮已开始，但还没进到具体工具（否则算工作）
-                thinking = s.thinkingStartedAt > 0L && s.currentToolName == null,
-                tool = s.currentToolName,
+                thinking = s.thinkingStartedAt > 0L && activeTool == null,
+                tool = activeTool,
                 pending = when {
                     s.pendingToolCall != null -> "approval"
                     s.pendingTerminalConfirm != null -> "terminal"
@@ -1609,6 +1610,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "继续推进当前任务。先简要说明上一轮的实际进展与当前卡点，然后直接动手做下一件事；" +
                 "全部完成后调用 goal_complete 宣告完成。"
 
+        /**
+         * 上一轮纯文本收尾（没调任何工具）时的续跑指令：比普通续跑更强地要求动手。
+         *
+         * 部分模型习惯先回一句「好的，我开始…」而不带工具调用；直接判停会让持续模式失效，
+         * 所以先用这条指令再踢一轮，明确告诉它上一轮没有实际动作、必须发出工具调用。
+         */
+        const val PERSISTENT_EMPTY_CONTINUATION_TEXT =
+            "上一轮你只回复了正文，没有调用任何工具，任务尚未推进。" +
+                "请立即调用工具执行下一步（查看/修改文件、运行命令等），不要只口头描述计划；" +
+                "若已完成则调用 goal_complete。"
+
+        /**
+         * 持续模式允许的连续「未调用任何工具」轮数。
+         * 与目标循环 MAX_GOAL_EMPTY_TURNS 取同一阈值：连续这么多轮都无动作才判定模型不会继续。
+         */
+        const val MAX_PERSISTENT_EMPTY_TURNS = 3
+
         /** 目标文本上限：再长的内容应该拆成多个目标，而不是当目标写。 */
         const val MAX_GOAL_CHARS = 2000
 
@@ -2000,7 +2018,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 id = cid,
                 title = _uiState.conversations.firstOrNull { it.id == cid }?.title ?: "会话",
                 state = state,
-                toolName = s.currentToolName,
+                toolName = s.currentToolName ?: s.streamingToolName,
                 compacting = s.isCompacting,
                 reconnecting = s.reconnecting,
                 // 计时按会话各算各的（旧版单一全局 startedAt 会把切过去那一刻当成起跑点）。
@@ -2908,6 +2926,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         editSlot(closingConversationId) {
             isSending = false
             currentToolName = null
+            streamingToolName = null
+            streamingToolArgs = null
             reconnecting = false
             reconnectAttempt = 0
             reconnectMax = 0
@@ -3155,6 +3175,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // 续跑轮不能归零，否则永远跑不到上限（每轮都从 0 开始）。
         if (!continuation && queuedMsgId == null && overrideText == null) {
             slotOf(sendCid).persistentRound = 0
+            slotOf(sendCid).persistentEmptyTurns = 0
             com.wy.openx.tools.AppContextHolder.clearGoalComplete(sendCid)
         }
 
@@ -3418,6 +3439,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             editSlot(requestConversationId) {
                 isSending = true
                 thinkingStartedAt = System.currentTimeMillis()
+                streamingToolName = null
+                streamingToolArgs = null
                 lastRequestError = null
             }
 
@@ -3495,9 +3518,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         "不要对 null 直接调用属性；出现「Cannot read properties of null (reading ...)」时，先列举页面实际存在的关键节点再重写脚本。" +
                         "evaluate 只返回精简 JSON，不要直接操纵业务数据。\n" +
                         "写文件纪律（大文件必须分块）：writeFile 的 content 是**模型输出**的一部分，单次输出 token 有限。" +
-                        "写超过约 200 行 / 8KB 的文件时，一次性 writeFile 会在中途被截断 → 参数残缺、写入失败。" +
-                        "正确做法：先用 writeFile 写开头（约 100~200 行），其余分多次用 appendFile(path, content) 追加，" +
-                        "每次同样控制在约 100~200 行，直到写完。整体覆盖用 writeFile，局部修改用 editFile。" +
+                        "写超过约 400 行 / 16KB 的文件时，一次性 writeFile 会在中途被截断 → 参数残缺、写入失败。" +
+                        "正确做法：先用 writeFile 写开头（约 200~400 行），其余分多次用 appendFile(path, content) 追加，" +
+                        "每次同样控制在约 200~400 行，直到写完。整体覆盖用 writeFile，局部修改用 editFile。" +
                         "收到「参数被截断」的报错时不要原样重试，按上述方式拆小分块。"))
                     )
                     val memoryProject = uiState.settings.currentProject.trim()
@@ -3875,6 +3898,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val settled = messages.dropLastWhile { it.role == MessageRole.USER && it.queued }.size
                         messages = messages.toMutableList().also { it.add(settled, toolCallMsg) }
                         currentToolName = toolName
+                        streamingToolName = null
+                        streamingToolArgs = null
                         // 本轮的「有没有真干活」计数，持续模式据此识别纯文本收尾。
                         turnToolCalls++
                         // 走到工具调用 = 本轮请求已经成功返回，不在重连中。
@@ -4008,7 +4033,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // 思考内容里可能包含 `</thinking>` 字面量，字符串匹配会提前误判。
                 onThinkingClosed = {
                     if (firstContentAt == 0L) firstContentAt = System.currentTimeMillis()
+                    rq.deltaFlushJob?.cancel()
+                    rq.deltaFlushJob = null
+                    flushDeltaToMessages(requestConversationId)
                     finishThinkingSegment(requestConversationId)
+                },
+                onToolPreview = { name, args ->
+                    editSlot(requestConversationId) {
+                        streamingToolName = name
+                        streamingToolArgs = args
+                    }
                 },
                 historyMessages = projectedHistory,
                 // 检查点桶按本轮归属：并发下不能让 A 的文件写入落进 B 的桶。
@@ -4169,6 +4203,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             editSlot(requestConversationId) {
                 isSending = false
                 currentToolName = null
+                streamingToolName = null
+                streamingToolArgs = null
                 reconnecting = false
                 reconnectAttempt = 0
                 reconnectMax = 0
@@ -4247,6 +4283,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 editSlot(requestConversationId) {
                     isSending = false
                     currentToolName = null
+                    streamingToolName = null
+                    streamingToolArgs = null
                     reconnecting = false
                     reconnectAttempt = 0
                     reconnectMax = 0
@@ -4515,17 +4553,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (slot.stopRequested) {
             // 用户手动停止：本轮不该续跑，轮次也归零（下次发新消息重新计）。
             slot.persistentRound = 0
+            slot.persistentEmptyTurns = 0
             return false
         }
         // consume 语义：取走即清。不消费掉的话，这个标记会一直留着，
         // 让后续每一轮都误以为「已完成」而不再续跑。
         if (com.wy.openx.tools.AppContextHolder.consumeGoalComplete(conversationId)) {
             slot.persistentRound = 0
+            slot.persistentEmptyTurns = 0
             appendSystemNotice(conversationId, "任务已完成，持续模式停止续跑")
             return false
         }
         if (!turnSucceeded) {
             slot.persistentRound = 0
+            slot.persistentEmptyTurns = 0
             return false
         }
         // 用户又发了消息、或已有轮在跑：让它们先跑，不在这里抢一轮。
@@ -4536,6 +4577,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // 判定规则（只看末尾/排除疑问句/排除未完词）见 [PersistentCompletion]。
         if (com.wy.openx.data.util.PersistentCompletion.isCompletionClaim(turnFinalText)) {
             slot.persistentRound = 0
+            slot.persistentEmptyTurns = 0
             appendSystemNotice(
                 conversationId,
                 "模型已声明完成（未调用 goal_complete），持续模式停止续跑。" +
@@ -4544,21 +4586,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return false
         }
 
-        // 兜底二：本轮一个工具都没调 = 纯文本收尾，模型认为无事可做。
-        // 再续跑只会得到同样的回答，白白烧 token（用户实测的反复空转就是这种形态）。
-        if (slot.turnToolCalls == 0) {
-            slot.persistentRound = 0
-            appendSystemNotice(
-                conversationId,
-                "本轮未调用任何工具（模型未继续干活），持续模式停止续跑"
-            )
-            return false
+        // 兜底二：本轮没调任何工具（纯文本收尾）。
+        // 单轮就停会让「先回一句正文再准备干活」的模型直接被判停、持续模式形同虚设，
+        // 故像目标循环一样容忍连续若干轮：用更强的提醒再踢一轮（要求必须发出工具调用），
+        // 连续 MAX_PERSISTENT_EMPTY_TURNS 轮都没动作才判定模型不会继续。
+        val emptyTurn = slot.turnToolCalls == 0
+        if (emptyTurn) {
+            val empty = slot.persistentEmptyTurns + 1
+            if (empty >= MAX_PERSISTENT_EMPTY_TURNS) {
+                slot.persistentRound = 0
+                slot.persistentEmptyTurns = 0
+                appendSystemNotice(
+                    conversationId,
+                    "连续 $MAX_PERSISTENT_EMPTY_TURNS 轮未调用任何工具（模型未继续干活），持续模式停止续跑"
+                )
+                return false
+            }
+            slot.persistentEmptyTurns = empty
+        } else {
+            slot.persistentEmptyTurns = 0
         }
 
         val maxRounds = uiState.settings.persistentMaxRounds
         if (maxRounds <= 0) return false
         if (slot.persistentRound >= maxRounds) {
             slot.persistentRound = 0
+            slot.persistentEmptyTurns = 0
             appendSystemNotice(
                 conversationId,
                 "已续跑 $maxRounds 轮仍未宣告完成，持续模式停止（可在偏好设置里调高轮数上限）"
@@ -4567,7 +4620,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         slot.persistentRound++
         val started = sendMessage(
-            overrideText = PERSISTENT_CONTINUATION_TEXT,
+            overrideText = if (emptyTurn) PERSISTENT_EMPTY_CONTINUATION_TEXT else PERSISTENT_CONTINUATION_TEXT,
             targetConversationId = conversationId,
             continuation = true
         )
@@ -5563,6 +5616,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         editSlot(cid) {
             persistentMode = enabled
             persistentRound = 0
+            persistentEmptyTurns = 0
         }
         // 开关翻转即丢掉残留的完成标记：上一轮留下的「已完成」不该让新任务直接停跑。
         com.wy.openx.tools.AppContextHolder.clearGoalComplete(cid)

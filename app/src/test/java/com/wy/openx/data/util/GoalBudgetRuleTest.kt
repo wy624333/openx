@@ -63,6 +63,24 @@ class GoalBudgetRuleTest {
         assertTrue("续跑指令必须指向 goal_status", "goal_status" in body)
     }
 
+    /** 持续模式不得因单轮纯文本收尾就直接判停：应容忍连续多轮无工具动作，与目标循环同阈值。 */
+    @Test
+    fun `持续模式容忍连续无工具轮`() {
+        val root = guessProjectDir()
+        val vm = java.io.File(root, "app/src/main/java/com/wy/openx/ui/viewmodel/MainViewModel.kt").readText()
+        assertEquals(
+            "持续模式连续无工具轮数阈值应为 3（对齐目标循环）",
+            3,
+            Regex("""MAX_PERSISTENT_EMPTY_TURNS\s*=\s*(\d+)""").find(vm)!!.groupValues[1].toInt()
+        )
+        assertTrue("空轮续跑应使用更强的续跑指令", "PERSISTENT_EMPTY_CONTINUATION_TEXT" in vm)
+        assertTrue("应有连续空轮计数器，达到阈值才停", "persistentEmptyTurns" in vm)
+        assertTrue(
+            "达到阈值后的提示应带实际轮数",
+            "MAX_PERSISTENT_EMPTY_TURNS 轮未调用任何工具" in vm
+        )
+    }
+
     private fun guessProjectDir(): String {
         var dir: java.io.File? = java.io.File("").absoluteFile
         while (dir != null) {

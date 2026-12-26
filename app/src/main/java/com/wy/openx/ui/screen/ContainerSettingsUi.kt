@@ -109,7 +109,7 @@ internal fun ContainerProfileEditorSheet(
     ) { uri -> if (uri != null) pickedUri = uri.toString() }
 
     // 按屏高比例限高：固定 720dp 在小屏上超过整屏 → 抽屉顶到状态栏。
-    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * 0.82f).dp
+    val maxSheetHeight = (LocalConfiguration.current.screenHeightDp * 0.72f).dp
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
